@@ -67,9 +67,6 @@ const ConfirmationModal = lazy(() =>
 const PdfViewerModal = lazy(() =>
   import('./components/PdfViewerModal').then((m) => ({ default: m.PdfViewerModal }))
 );
-const ShareModal = lazy(() =>
-  import('./components/ShareModal').then((m) => ({ default: m.ShareModal }))
-);
 
 const STORAGE_KEY_MASTER_ITEMS = 'dsr_master_items_v4';
 const STORAGE_KEY_ESTIMATE = 'dsr_master_estimate_items_v4';
@@ -233,7 +230,6 @@ export default function App() {
   const [isConfirmModalOpen, setIsConfirmModalOpen] = useState(false);
   const [isPdfModalOpen, setIsPdfModalOpen] = useState(false);
   const [targetPdfPage, setTargetPdfPage] = useState(20);
-  const [isShareModalOpen, setIsShareModalOpen] = useState(false);
 
   // Trigger immediate catalog load if navigating to catalog-dependent views or modals
   useEffect(() => {
@@ -998,13 +994,10 @@ export default function App() {
         }}
         reviewState={reviewState}
         estimateCount={estimateItems.length}
-        onOpenConfirmModal={() => setIsConfirmModalOpen(true)}
         onOpenAddItemModal={() => {
           setEditingItem(null);
           setIsEditModalOpen(true);
         }}
-        onExportCatalog={handleDownloadBackup}
-        onOpenShareModal={() => setIsShareModalOpen(true)}
         theme={theme}
         onToggleTheme={toggleTheme}
       />
@@ -1028,7 +1021,7 @@ export default function App() {
                 showToast('Inventory submitted. Building Electrical Load calculated.');
                 setCurrentView('building-load');
               }}
-              onProceedToNext={() => setCurrentView('review')}
+              onProceedToNext={() => setCurrentView('catalog')}
               onNotify={showToast}
             />
           ) : currentView === 'building-load' ? (
@@ -1040,7 +1033,7 @@ export default function App() {
                 showToast('Building Load confirmed. Floor-wise MCBDB schedule generated.');
                 setCurrentView('mcb-db');
               }}
-              onProceedToNext={() => setCurrentView('review')}
+              onProceedToNext={() => setCurrentView('catalog')}
               onNotify={showToast}
             />
           ) : currentView === 'mcb-db' ? (
@@ -1342,14 +1335,6 @@ export default function App() {
             isOpen={isPdfModalOpen}
             onClose={() => setIsPdfModalOpen(false)}
             targetPage={targetPdfPage}
-          />
-        )}
-
-        {isShareModalOpen && (
-          <ShareModal
-            isOpen={isShareModalOpen}
-            onClose={() => setIsShareModalOpen(false)}
-            sharedUrl={typeof window !== 'undefined' ? window.location.href : 'https://ais-pre-3ecfb57sfon7a2ka7m3nnb-843606876752.asia-northeast1.run.app'}
           />
         )}
       </Suspense>

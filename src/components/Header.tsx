@@ -1,14 +1,9 @@
 import React from 'react';
 import {
-  CheckCircle2,
   Calculator,
   BookOpen,
   Plus,
-  Download,
-  Eye,
   ExternalLink,
-  ShieldCheck,
-  HardDrive,
   ClipboardList,
   Compass,
   Zap,
@@ -24,10 +19,7 @@ interface HeaderProps {
   onViewChange: (view: ViewMode) => void;
   reviewState: ReviewState;
   estimateCount: number;
-  onOpenConfirmModal: () => void;
   onOpenAddItemModal: () => void;
-  onExportCatalog: () => void;
-  onOpenShareModal: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
 }
@@ -37,10 +29,7 @@ export const Header: React.FC<HeaderProps> = ({
   onViewChange,
   reviewState,
   estimateCount,
-  onOpenConfirmModal,
   onOpenAddItemModal,
-  onExportCatalog,
-  onOpenShareModal,
   theme,
   onToggleTheme,
 }) => {
@@ -143,22 +132,6 @@ export const Header: React.FC<HeaderProps> = ({
               )}
             </button>
 
-            {!reviewState.isConfirmed ? (
-              <button
-                onClick={onOpenConfirmModal}
-                className="flex items-center gap-1 bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold px-2.5 py-1 rounded-md border border-emerald-500 dark:border-emerald-400/30 transition-colors whitespace-nowrap shrink-0"
-                title="Confirm & Finalize DSR Catalog"
-              >
-                <CheckCircle2 className="w-3 h-3" />
-                <span>Confirm</span>
-              </button>
-            ) : (
-              <div className="hidden sm:flex items-center gap-1 text-[11px] text-emerald-800 dark:text-emerald-400 bg-emerald-100 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/30 px-2 py-1 rounded-md">
-                <ShieldCheck className="w-3 h-3" />
-                <span>Confirmed</span>
-              </div>
-            )}
-
             <button
               onClick={onOpenAddItemModal}
               className="flex items-center gap-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/90 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-[11px] font-medium px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 transition-colors whitespace-nowrap shrink-0"
@@ -166,24 +139,6 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Plus className="w-3 h-3 text-emerald-700 dark:text-emerald-400" />
               <span className="hidden md:inline">Add Item</span>
-            </button>
-
-            <button
-              onClick={onOpenShareModal}
-              className="flex items-center gap-1 bg-blue-50 hover:bg-blue-100 dark:bg-blue-600/20 dark:hover:bg-blue-600/30 text-blue-800 dark:text-blue-300 dark:hover:text-white text-[11px] font-medium px-2 py-1 rounded-md border border-blue-300 dark:border-blue-500/30 transition-colors whitespace-nowrap shrink-0"
-              title="Host in Google Drive / Live Cloud URL"
-            >
-              <HardDrive className="w-3 h-3 text-blue-700 dark:text-blue-400" />
-              <span className="hidden sm:inline">GDrive</span>
-            </button>
-
-            <button
-              onClick={onExportCatalog}
-              className="flex items-center gap-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-300 dark:hover:text-white text-[11px] font-medium px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700/80 transition-colors whitespace-nowrap shrink-0"
-              title="Export DSR Catalog Backup (JSON)"
-            >
-              <Download className="w-3 h-3" />
-              <span className="hidden md:inline">Export</span>
             </button>
           </div>
         </div>
@@ -223,26 +178,8 @@ export const Header: React.FC<HeaderProps> = ({
 
           <span className="h-4 w-px bg-slate-300 dark:bg-slate-800 shrink-0" aria-hidden="true" />
 
-          {/* Right: Catalog, Review, BOQ & Original PDF */}
+          {/* Right: DSR 2025, BOQ & Original PDF */}
           <div className="flex items-center gap-1 shrink-0">
-            <button
-              onClick={() => onViewChange('review')}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] border transition-colors whitespace-nowrap shrink-0 ${
-                currentView === 'review'
-                  ? 'bg-amber-100 text-amber-900 border-amber-400 font-semibold dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/30'
-                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/50 font-medium'
-              }`}
-              title={reviewState.isConfirmed ? 'Catalog saved' : 'Unsaved catalog changes'}
-            >
-              <Eye className="w-3.5 h-3.5" />
-              <span>Review</span>
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  reviewState.isConfirmed ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-amber-500 dark:bg-amber-400'
-                }`}
-              />
-            </button>
-
             <button
               onClick={() => onViewChange('catalog')}
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] border transition-colors whitespace-nowrap shrink-0 ${
@@ -252,7 +189,7 @@ export const Header: React.FC<HeaderProps> = ({
               }`}
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span>Catalog</span>
+              <span>DSR 2025</span>
               <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                 ({reviewState.totalActive.toLocaleString()})
               </span>
