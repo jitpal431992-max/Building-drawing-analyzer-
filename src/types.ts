@@ -118,6 +118,24 @@ export interface FloorPlanRoom {
   radiusPx?: number;
   // For 'polygon': unrotated points in image pixel coordinates
   points?: FloorPlanPoint[];
+  // Per-shape persistent subdivision handle layout
+  subdivision?: {
+    cols: number;
+    rows: number;
+    colSplits: number[];
+    rowSplits: number[];
+  };
+  polySubdivision?: {
+    edgeIdx: number;
+    sectionCount: number;
+    splits: number[];
+  };
+  circleSubdivision?: {
+    sectors: number;
+    rings: number;
+    angleSplitsDeg: number[];
+    ringSplits: number[];
+  };
 }
 
 export type VentilationRoomType = 'general' | 'toilet' | 'kitchen_lab';

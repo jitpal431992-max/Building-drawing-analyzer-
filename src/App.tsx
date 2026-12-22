@@ -11,6 +11,8 @@ import {
   Check,
   Printer,
   Loader2,
+  Scale,
+  X,
 } from 'lucide-react';
 import { DSRMasterItem, DSRVariantItem, BOQItem, ReviewState, ViewMode, FilterOptions, InventoryRow } from './types';
 import {
@@ -18,6 +20,7 @@ import {
   getCategories,
   getItemMinRate,
 } from './data/dsrHelpers';
+import { buildCompareEntry, CompareRef, makeCompareKey } from './utils/dsrCompare';
 import { STORAGE_KEY_INVENTORY, createEmptyRow } from './data/inventorySchema';
 import { Header } from './components/Header';
 
@@ -67,9 +70,14 @@ const ConfirmationModal = lazy(() =>
 const PdfViewerModal = lazy(() =>
   import('./components/PdfViewerModal').then((m) => ({ default: m.PdfViewerModal }))
 );
+const CompareDrawerModal = lazy(() =>
+  import('./components/CompareDrawerModal').then((m) => ({ default: m.CompareDrawerModal }))
+);
 
 const STORAGE_KEY_MASTER_ITEMS = 'dsr_master_items_v4';
 const STORAGE_KEY_ESTIMATE = 'dsr_master_estimate_items_v4';
+const STORAGE_KEY_COMPARE = 'dsr_compare_refs_v1';
+const MAX_COMPARE_ITEMS = 4;
 
 const ViewFallback: React.FC<{ label?: string }> = ({ label = 'Loading workspace...' }) => (
   <div className="bg-white dark:bg-slate-900/60 border border-slate-300 dark:border-slate-800 rounded-xl p-10 flex items-center justify-center gap-2.5 text-slate-600 dark:text-slate-300 text-xs font-medium">
@@ -230,6 +238,21 @@ export default function App() {
   const [isConfirmModalOpen, setIsConfirmModalOpen] = useState(false);
   const [isPdfModalOpen, setIsPdfModalOpen] = useState(false);
   const [targetPdfPage, setTargetPdfPage] = useState(20);
+  const [isCompareModalOpen, setIsCompareModalOpen] = useState(false);
+  const [compareRefs, setCompareRefs] = useState<CompareRef[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_COMPARE);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.slice(0, MAX_COMPARE_ITEMS);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return [];
+  });
 
   // Trigger immediate catalog load if navigating to catalog-dependent views or modals
   useEffect(() => {
@@ -239,11 +262,12 @@ export default function App() {
       currentView === 'dsr-mapping' ||
       currentView === 'estimate' ||
       isEditModalOpen ||
-      isConfirmModalOpen
+      isConfirmModalOpen ||
+      isCompareModalOpen
     ) {
       void ensureCatalogLoaded();
     }
-  }, [currentView, isEditModalOpen, isConfirmModalOpen, ensureCatalogLoaded]);
+  }, [currentView, isEditModalOpen, isConfirmModalOpen, isCompareModalOpen, ensureCatalogLoaded]);
 
   // Filter state
   const [filters, setFilters] = useState<FilterOptions>({
@@ -322,11 +346,82 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.removeItem('dsr_compare_ids_v1');
+      localStorage.setItem(STORAGE_KEY_COMPARE, JSON.stringify(compareRefs));
     } catch {
       // ignore storage errors
     }
+  }, [compareRefs]);
+
+  const compareKeys = useMemo(
+    () => new Set(compareRefs.map((r) => r.key)),
+    [compareRefs]
+  );
+
+  const compareEntries = useMemo(() => {
+    if (items.length === 0 || compareRefs.length === 0) return [];
+    const byId = new Map(items.map((it) => [it.id, it]));
+    const resolved = [];
+    for (const ref of compareRefs) {
+      const item = byId.get(ref.itemId);
+      if (!item || item.isDeleted) continue;
+      if (ref.variantCode) {
+        const variant = (item.variants || []).find(
+          (v) => v.code === ref.variantCode && !v.isDeleted
+        );
+        if (!variant) continue;
+        resolved.push(buildCompareEntry(item, variant, ref));
+      } else {
+        resolved.push(buildCompareEntry(item, undefined, ref));
+      }
+    }
+    return resolved;
+  }, [items, compareRefs]);
+
+  const handleToggleCompare = useCallback(
+    (item: DSRMasterItem, variant?: DSRVariantItem) => {
+      const key = makeCompareKey(item.id, variant?.code);
+      const code = variant?.code || item.c;
+      setCompareRefs((prev) => {
+        if (prev.some((r) => r.key === key)) {
+          showToast(`Removed ${code} from comparison.`);
+          return prev.filter((r) => r.key !== key);
+        }
+        if (prev.length >= MAX_COMPARE_ITEMS) {
+          showToast(`You can compare up to ${MAX_COMPARE_ITEMS} items at a time.`);
+          return prev;
+        }
+        showToast(`Added ${code} to DSR 2025 comparison (${prev.length + 1}/${MAX_COMPARE_ITEMS}).`);
+        return [...prev, { key, itemId: item.id, variantCode: variant?.code }];
+      });
+    },
+    [showToast]
+  );
+
+  const handleAddCompareEntry = useCallback(
+    (item: DSRMasterItem, variant?: DSRVariantItem) => {
+      const key = makeCompareKey(item.id, variant?.code);
+      const code = variant?.code || item.c;
+      setCompareRefs((prev) => {
+        if (prev.some((r) => r.key === key)) return prev;
+        if (prev.length >= MAX_COMPARE_ITEMS) {
+          showToast(`Maximum ${MAX_COMPARE_ITEMS} items in comparison.`);
+          return prev;
+        }
+        showToast(`Added ${code} to comparison.`);
+        return [...prev, { key, itemId: item.id, variantCode: variant?.code }];
+      });
+    },
+    [showToast]
+  );
+
+  const handleRemoveCompareKey = useCallback((key: string) => {
+    setCompareRefs((prev) => prev.filter((r) => r.key !== key));
   }, []);
+
+  const handleClearCompare = useCallback(() => {
+    setCompareRefs([]);
+    showToast('Cleared comparison selection.');
+  }, [showToast]);
 
   const isCatalogView = currentView === 'catalog' || currentView === 'review';
 
@@ -1165,10 +1260,28 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3">
-                  <span>
+                <div className="flex items-center gap-2 sm:gap-3">
+                  <span className="hidden sm:inline">
                     Showing <strong className="text-slate-900 dark:text-white font-mono">{Math.min(visibleCount, sortedItems.length)}</strong> of <strong className="text-slate-900 dark:text-white font-mono">{sortedItems.length.toLocaleString()}</strong> items
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsCompareModalOpen(true)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold border transition-colors ${
+                      compareRefs.length > 0
+                        ? 'bg-cyan-600 hover:bg-cyan-500 text-white border-cyan-600 dark:bg-cyan-500 dark:text-slate-950 dark:border-cyan-400'
+                        : 'bg-white hover:bg-cyan-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-cyan-800 dark:text-cyan-300 border-cyan-300 dark:border-cyan-700/70'
+                    }`}
+                    title="Open side-by-side DSR 2025 specification comparison"
+                  >
+                    <Scale className="w-3.5 h-3.5" />
+                    <span>Compare Specs</span>
+                    {compareRefs.length > 0 && (
+                      <span className="font-mono text-[10px] px-1 rounded bg-white/25 dark:bg-slate-950/20">
+                        {compareRefs.length}
+                      </span>
+                    )}
+                  </button>
                   <button
                     type="button"
                     onClick={() => window.print()}
@@ -1237,6 +1350,8 @@ export default function App() {
                             setTargetPdfPage(p);
                             setIsPdfModalOpen(true);
                           }}
+                          compareKeys={compareKeys}
+                          onToggleCompare={handleToggleCompare}
                         />
                       ))}
 
@@ -1267,6 +1382,8 @@ export default function App() {
                         setTargetPdfPage(p);
                         setIsPdfModalOpen(true);
                       }}
+                      compareKeys={compareKeys}
+                      onToggleCompare={handleToggleCompare}
                     />
                   )}
 
@@ -1337,7 +1454,77 @@ export default function App() {
             targetPage={targetPdfPage}
           />
         )}
+
+        {isCompareModalOpen && (
+          <CompareDrawerModal
+            isOpen={isCompareModalOpen}
+            entries={compareEntries}
+            allItems={items}
+            maxItems={MAX_COMPARE_ITEMS}
+            onClose={() => setIsCompareModalOpen(false)}
+            onRemove={handleRemoveCompareKey}
+            onClear={handleClearCompare}
+            onAddEntry={handleAddCompareEntry}
+            onAddToEstimate={handleAddToEstimate}
+            onViewPdfPage={(p) => {
+              setTargetPdfPage(p);
+              setIsPdfModalOpen(true);
+            }}
+            onNotify={showToast}
+          />
+        )}
       </Suspense>
+
+      {/* Floating Bottom Compare Tray in DSR 2025 Catalog */}
+      {isCatalogView && compareEntries.length > 0 && !isCompareModalOpen && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 no-print max-w-[95vw]">
+          <div className="bg-slate-900/95 dark:bg-slate-950/95 text-white border border-cyan-500/60 shadow-2xl rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center gap-2.5 backdrop-blur">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-300 shrink-0">
+              <Scale className="w-4 h-4" />
+              <span>Compare ({compareEntries.length}/{MAX_COMPARE_ITEMS})</span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {compareEntries.map((entry) => (
+                <span
+                  key={entry.ref.key}
+                  className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-mono text-emerald-300"
+                >
+                  <span>{entry.displayCode}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveCompareKey(entry.ref.key)}
+                    className="p-0.5 rounded hover:bg-slate-700 text-slate-400 hover:text-white"
+                    title={`Remove ${entry.displayCode}`}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1.5 ml-auto pl-1">
+              <button
+                type="button"
+                onClick={handleClearCompare}
+                className="px-2 py-1 rounded-lg text-[11px] font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsCompareModalOpen(true)}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-cyan-500 hover:bg-cyan-400 text-slate-950 transition-colors inline-flex items-center gap-1.5"
+              >
+                <Scale className="w-3.5 h-3.5" />
+                <span>
+                  {compareEntries.length >= 2 ? 'Compare Specs' : 'Open Comparison'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

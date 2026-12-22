@@ -4,14 +4,18 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ArrowUpFromLine,
   Check,
   Circle,
+  Combine,
   Compass,
   Crosshair,
   FileSpreadsheet,
   FileText,
   FileUp,
+  Grid2x2,
   Hexagon,
+  Keyboard,
   Layers,
   Lock,
   Maximize2,
@@ -44,6 +48,24 @@ import {
   isLikelyDimensionOrAreaText,
   parseDimensionPair,
 } from '../utils/floorPlanTextParser';
+import {
+  buildSplitBounds,
+  computePolygonEdgeExtrusion,
+  computeRectExtrusion,
+  computeRectSectionExtrusion,
+  computeSubdividedCircleWedges,
+  computeSubdividedPolygonsWithSplits,
+  computeSubdividedRectsWithSplits,
+  ExtrudeProfile,
+  getWorldPolygonBoundingBox,
+  mergeRoomsToWorldPolygon,
+  normalizeAngleSplitsDeg,
+  normalizeSplits,
+  RectSide,
+  roomToWorldPolygon,
+} from '../utils/floorPlanGeometry';
+
+type ActiveExtrudeProfile = ExtrudeProfile | 'section';
 
 async function loadPdfJs() {
   const [pdfjsLib, workerMod] = await Promise.all([
@@ -56,6 +78,7 @@ async function loadPdfJs() {
 
 const STORAGE_KEY_FLOOR_PLAN = 'dsr_floor_plan_mapper_v1';
 const FEET_PER_METER = 3.280839895;
+const SQFT_PER_SQM = 10.7639104;
 
 const ROOM_PALETTE = [
   '#10b981', // Emerald
@@ -68,7 +91,7 @@ const ROOM_PALETTE = [
   '#f97316', // Orange
 ];
 
-type ActiveTool = 'select' | 'rect' | 'polygon' | 'circle' | 'calibrate';
+type ActiveTool = 'select' | 'rect' | 'polygon' | 'circle' | 'calibrate' | 'measure';
 type DimUnit = 'm' | 'ft';
 
 interface ComputedRoomMetrics {
@@ -703,8 +726,49 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
   const [floorFilter, setFloorFilter] = useState<string>('ALL');
   const [activeTool, setActiveTool] = useState<ActiveTool>('rect');
 
-  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [selectedRoomIds, setSelectedRoomIds] = useState<string[]>([]);
   const [hoveredRoomId, setHoveredRoomId] = useState<string | null>(null);
+  const [showShortcutsHelp, setShowShortcutsHelp] = useState<boolean>(false);
+
+  // Rectangle, Polygon & Circle Subdivision / Extrusion Facility state
+  const [rectToolPanel, setRectToolPanel] = useState<'none' | 'subdivide' | 'extrude'>('none');
+  const [subdivideCols, setSubdivideCols] = useState<number>(2);
+  const [subdivideRows, setSubdivideRows] = useState<number>(1);
+  const [subdivideColSplits, setSubdivideColSplits] = useState<number[]>([0.5]);
+  const [subdivideRowSplits, setSubdivideRowSplits] = useState<number[]>([]);
+  const [subdivideGapInput, setSubdivideGapInput] = useState<string>('0');
+  const [syncSharedEdges, setSyncSharedEdges] = useState<boolean>(true);
+  const [extrudeSide, setExtrudeSide] = useState<RectSide>('right');
+  const [extrudeProfile, setExtrudeProfile] = useState<ActiveExtrudeProfile>('section');
+  const [extrudeSelectedSections, setExtrudeSelectedSections] = useState<number[]>([0]);
+  const [extrudeSpanPct, setExtrudeSpanPct] = useState<number>(50);
+  const [extrudeDepthInput, setExtrudeDepthInput] = useState<string>('1.50');
+  const [polyExtrudeEdgeIdx, setPolyExtrudeEdgeIdx] = useState<number>(0);
+  const [polyExtrudeSectionCount, setPolyExtrudeSectionCount] = useState<number>(2);
+  const [polyExtrudeSplits, setPolyExtrudeSplits] = useState<number[]>([0.5]);
+  const [polyExtrudeSelectedSections, setPolyExtrudeSelectedSections] = useState<number[]>([0]);
+  const [circleSubSectors, setCircleSubSectors] = useState<number>(2);
+  const [circleSubRings, setCircleSubRings] = useState<number>(1);
+  const [circleAngleSplitsDeg, setCircleAngleSplitsDeg] = useState<number[]>([0, 180]);
+  const [circleRingSplits, setCircleRingSplits] = useState<number[]>([]);
+  const [extrudeDragPreview, setExtrudeDragPreview] = useState<{
+    side?: RectSide;
+    polyEdgeIndex?: number;
+    depthPx: number;
+  } | null>(null);
+
+  // Calibrated Measure Tool state
+  const [measurePoints, setMeasurePoints] = useState<FloorPlanPoint[]>([]);
+  const [measureClosed, setMeasureClosed] = useState<boolean>(false);
+  const [measureCompleted, setMeasureCompleted] = useState<boolean>(false);
+
+  // Marquee multi-selection draft box (image coordinates)
+  const [marqueeBox, setMarqueeBox] = useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
 
   // Viewport Transform State
   const [zoom, setZoom] = useState<number>(1);
@@ -762,25 +826,42 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const tableRowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
   const focusedDimFieldRef = useRef<string | null>(null);
+  const clickedRoomOnDownRef = useRef<string | null>(null);
 
   // Pointer interaction ref for zero-lag drag operations
   const dragSessionRef = useRef<{
     kind:
       | 'pan'
+      | 'marquee-select'
       | 'draw-rect'
       | 'draw-circle'
       | 'move-room'
       | 'rotate-room'
       | 'resize-rect-corner'
       | 'resize-rect-edge'
+      | 'extrude-rect-edge'
+      | 'extrude-poly-edge'
+      | 'slide-subdivide-col'
+      | 'slide-subdivide-row'
+      | 'slide-poly-edge-split'
+      | 'slide-circle-angle'
+      | 'slide-circle-ring'
       | 'resize-circle'
       | 'move-poly-vertex';
     startClientX: number;
     startClientY: number;
     startPan: { x: number; y: number };
     startImgPt: FloorPlanPoint;
+    pendingSelectRoomId?: string;
     roomSnapshot?: FloorPlanRoom;
-    handleIndex?: number; // corner 0..3, edge 0..3 (Top,Right,Bottom,Left), or vertex idx
+    multiRoomSnapshots?: FloorPlanRoom[];
+    sharedEdgeNeighbors?: {
+      room: FloorPlanRoom;
+      edge: 'left' | 'right' | 'top' | 'bottom';
+    }[];
+    handleIndex?: number; // corner 0..3, edge 0..3 (Top,Right,Bottom,Left), split idx, or vertex idx
+    extrudeSide?: RectSide;
+    polyEdgeIndex?: number;
   } | null>(null);
 
   const activeSheet = useMemo(
@@ -788,10 +869,79 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     [sheets, activeSheetId]
   );
 
-  const selectedRoom = useMemo(
-    () => rooms.find((r) => r.id === selectedRoomId) || null,
-    [rooms, selectedRoomId]
+  const selectedRoomId =
+    selectedRoomIds.length > 0 ? selectedRoomIds[selectedRoomIds.length - 1] : null;
+
+  const selectedRooms = useMemo(
+    () => rooms.filter((r) => selectedRoomIds.includes(r.id)),
+    [rooms, selectedRoomIds]
   );
+
+  const selectedSameSheetRooms = useMemo(
+    () =>
+      activeSheet
+        ? selectedRooms.filter((r) => r.sheetId === activeSheet.id)
+        : [],
+    [selectedRooms, activeSheet]
+  );
+
+  const selectedRoom = useMemo(
+    () => (selectedRoomIds.length === 1 ? rooms.find((r) => r.id === selectedRoomIds[0]) || null : null),
+    [rooms, selectedRoomIds]
+  );
+
+  // Sync per-shape subdivision layout & panel state when a shape is clicked/selected
+  useEffect(() => {
+    if (!selectedRoom) {
+      if (rectToolPanel !== 'none') setRectToolPanel('none');
+      setExtrudeDragPreview(null);
+      return;
+    }
+    if (selectedRoom.shapeType === 'circle') {
+      if (rectToolPanel === 'extrude') setRectToolPanel('none');
+      setExtrudeDragPreview(null);
+      const cSub = selectedRoom.circleSubdivision;
+      const nextSectors = cSub ? Math.max(1, Math.min(16, Math.round(cSub.sectors))) : 2;
+      const nextRings = cSub ? Math.max(1, Math.min(4, Math.round(cSub.rings))) : 1;
+      const nextAngles = normalizeAngleSplitsDeg(cSub?.angleSplitsDeg || [], nextSectors);
+      const nextRingSplits = normalizeSplits(cSub?.ringSplits || [], nextRings, 0.14);
+      setCircleSubSectors(nextSectors);
+      setCircleSubRings(nextRings);
+      setCircleAngleSplitsDeg(nextAngles);
+      setCircleRingSplits(nextRingSplits);
+      return;
+    }
+    if (selectedRoom.shapeType === 'rect' || selectedRoom.shapeType === 'polygon') {
+      const sub = selectedRoom.subdivision;
+      const nextCols = sub ? Math.max(1, Math.min(12, Math.round(sub.cols))) : 2;
+      const nextRows = sub ? Math.max(1, Math.min(12, Math.round(sub.rows))) : 1;
+      const nextColSplits = normalizeSplits(sub?.colSplits || [], nextCols, 0.05);
+      const nextRowSplits = normalizeSplits(sub?.rowSplits || [], nextRows, 0.05);
+      setSubdivideCols(nextCols);
+      setSubdivideRows(nextRows);
+      setSubdivideColSplits(nextColSplits);
+      setSubdivideRowSplits(nextRowSplits);
+      const maxSec = extrudeSide === 'top' || extrudeSide === 'bottom' ? nextCols : nextRows;
+      setExtrudeSelectedSections((prev) => {
+        const filtered = prev.filter((idx) => idx >= 0 && idx < maxSec);
+        return filtered.length > 0 ? filtered : [0];
+      });
+    }
+    if (selectedRoom.shapeType === 'polygon') {
+      const n = selectedRoom.points?.length || 0;
+      const pSub = selectedRoom.polySubdivision;
+      const nextEdgeIdx = n > 0 ? (((pSub?.edgeIdx ?? 0) % n) + n) % n : 0;
+      const nextSecCount = pSub ? Math.max(1, Math.min(8, Math.round(pSub.sectionCount))) : 2;
+      const nextSplits = normalizeSplits(pSub?.splits || [], nextSecCount, 0.05);
+      setPolyExtrudeEdgeIdx(nextEdgeIdx);
+      setPolyExtrudeSectionCount(nextSecCount);
+      setPolyExtrudeSplits(nextSplits);
+      setPolyExtrudeSelectedSections((prev) => {
+        const filtered = prev.filter((idx) => idx >= 0 && idx < nextSecCount);
+        return filtered.length > 0 ? filtered : [0];
+      });
+    }
+  }, [selectedRoom?.id, selectedRoom?.shapeType, selectedRoom?.points?.length]);
 
   // Keep typed dimension inputs synchronized whenever selected room / unit / scale changes (without clobbering the currently focused input)
   useEffect(() => {
@@ -894,11 +1044,22 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     }
   }, [hoveredRoomId]);
 
-  // Keyboard shortcuts (Esc, polygon Backspace/Enter, Delete, Arrow nudge)
+  // CAD Keyboard Shortcuts (Tool quick selection, Merge, Subdivide, Extrude, Zoom, Rotate, Delete, Arrow nudge)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        targetEl?.isContentEditable
+      ) {
+        if (e.key === 'Escape') {
+          targetEl?.blur();
+        }
+        return;
+      }
 
       if (e.key === 'Escape') {
         setPolyPoints([]);
@@ -906,29 +1067,138 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
         setCircleDraft(null);
         setCalPts([]);
         setCalModalOpen(false);
+        setMeasurePoints([]);
+        setMeasureClosed(false);
+        setMeasureCompleted(false);
+        setMarqueeBox(null);
+        setExtrudeDragPreview(null);
+        setRectToolPanel('none');
+        setShowShortcutsHelp(false);
         dragSessionRef.current = null;
-      } else if (e.key === 'Backspace' && activeTool === 'polygon' && polyPoints.length > 0) {
+        if (polyPoints.length === 0 && !rectDraft && !circleDraft && calPts.length === 0 && measurePoints.length === 0) {
+          setSelectedRoomIds([]);
+        }
+        return;
+      }
+
+      if (e.key === 'Backspace' && activeTool === 'polygon' && polyPoints.length > 0) {
         e.preventDefault();
         setPolyPoints((prev) => prev.slice(0, -1));
-      } else if (e.key === 'Enter' && activeTool === 'polygon' && polyPoints.length >= 3) {
+        return;
+      }
+
+      if (e.key === 'Backspace' && activeTool === 'measure' && measurePoints.length > 0) {
+        e.preventDefault();
+        setMeasurePoints((prev) => prev.slice(0, -1));
+        setMeasureClosed(false);
+        setMeasureCompleted(false);
+        return;
+      }
+
+      if (e.key === 'Enter' && activeTool === 'polygon' && polyPoints.length >= 3) {
         e.preventDefault();
         finalizePolygon(polyPoints);
-      } else if (
-        (e.key === 'Delete' || e.key === 'Backspace') &&
-        selectedRoomId &&
-        activeTool === 'select'
-      ) {
+        return;
+      }
+
+      if (e.key === 'Enter' && activeTool === 'measure' && measurePoints.length >= 2) {
         e.preventDefault();
-        handleDeleteRoom(selectedRoomId);
-      } else if (
-        selectedRoom &&
+        setMeasureCompleted(true);
+        return;
+      }
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedRoomIds.length > 0) {
+        e.preventDefault();
+        handleDeleteSelectedRooms();
+        return;
+      }
+
+      if (
+        selectedRooms.length > 0 &&
         ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)
       ) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 2;
         const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
         const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
-        relocateRoomByDelta(selectedRoom, dx, dy);
+        relocateRoomsByDelta(selectedRooms, dx, dy);
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+
+      const switchTool = (nextTool: ActiveTool, label: string) => {
+        setActiveTool(nextTool);
+        setPolyPoints([]);
+        setCalPts([]);
+        setCalModalOpen(false);
+        onNotify?.(`Tool: ${label}`);
+      };
+
+      if (key === 'v') {
+        e.preventDefault();
+        switchTool('select', 'Select / Drag (V)');
+      } else if (key === 'r') {
+        e.preventDefault();
+        switchTool('rect', 'Rectangle (R)');
+      } else if (key === 'p') {
+        e.preventDefault();
+        switchTool('polygon', 'Polygon (P)');
+      } else if (key === 'c') {
+        e.preventDefault();
+        switchTool('circle', 'Circle (C)');
+      } else if (key === 'k') {
+        e.preventDefault();
+        switchTool('calibrate', 'Calibrate Scale (K)');
+      } else if (key === 'd') {
+        e.preventDefault();
+        switchTool('measure', 'Measure Distance (D)');
+      } else if (key === 'a') {
+        e.preventDefault();
+        setAutoExtractOnDraw((prev) => {
+          onNotify?.(`Auto Name ${!prev ? 'Enabled' : 'Disabled'} (A)`);
+          return !prev;
+        });
+      } else if (key === 'm') {
+        e.preventDefault();
+        if (selectedSameSheetRooms.length >= 2) {
+          handleMergeSelectedRooms();
+        } else {
+          onNotify?.('Shift+Click 2 or more shapes first, then press M to merge.');
+        }
+      } else if (key === 's') {
+        e.preventDefault();
+        if (selectedRoom) {
+          setRectToolPanel((p) => (p === 'subdivide' ? 'none' : 'subdivide'));
+        } else {
+          onNotify?.('Select a shape first to open Subdivision (S).');
+        }
+      } else if (key === 'e') {
+        e.preventDefault();
+        if (selectedRoom && (selectedRoom.shapeType === 'rect' || selectedRoom.shapeType === 'polygon')) {
+          setRectToolPanel((p) => (p === 'extrude' ? 'none' : 'extrude'));
+        } else {
+          onNotify?.('Select a Rectangle or Polygon shape first to Extrude (E).');
+        }
+      } else if (key === 'f' || key === '0') {
+        e.preventDefault();
+        if (activeSheet) fitSheetToViewport(activeSheet);
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        setZoom((z) => Number(Math.min(5, z * 1.2).toFixed(3)));
+      } else if (e.key === '-') {
+        e.preventDefault();
+        setZoom((z) => Number(Math.max(0.15, z / 1.2).toFixed(3)));
+      } else if (e.key === '[') {
+        e.preventDefault();
+        rotateSheetBy(-90);
+      } else if (e.key === ']') {
+        e.preventDefault();
+        rotateSheetBy(90);
+      } else if (e.key === '?') {
+        e.preventDefault();
+        setShowShortcutsHelp((v) => !v);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -1154,11 +1424,14 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
       const remaining = prev.filter((s) => s.id !== sheetId);
       if (activeSheetId === sheetId) {
         setActiveSheetId(remaining[0]?.id || null);
+        setMeasurePoints([]);
+        setMeasureClosed(false);
+        setMeasureCompleted(false);
       }
       return remaining;
     });
     setRooms((prev) => prev.filter((r) => r.sheetId !== sheetId));
-    setSelectedRoomId(null);
+    setSelectedRoomIds([]);
   };
 
   const handleUpdateRoom = (roomId: string, patch: Partial<FloorPlanRoom>) => {
@@ -1167,8 +1440,18 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
 
   const handleDeleteRoom = (roomId: string) => {
     setRooms((prev) => prev.filter((r) => r.id !== roomId));
-    if (selectedRoomId === roomId) setSelectedRoomId(null);
+    setSelectedRoomIds((prev) => prev.filter((id) => id !== roomId));
     if (hoveredRoomId === roomId) setHoveredRoomId(null);
+  };
+
+  const handleDeleteSelectedRooms = () => {
+    if (selectedRoomIds.length === 0) return;
+    const delSet = new Set(selectedRoomIds);
+    const count = selectedRoomIds.length;
+    setRooms((prev) => prev.filter((r) => !delSet.has(r.id)));
+    setSelectedRoomIds([]);
+    if (hoveredRoomId && delSet.has(hoveredRoomId)) setHoveredRoomId(null);
+    onNotify?.(`Removed ${count} selected ${count === 1 ? 'shape' : 'shapes'}.`);
   };
 
   const relocateRoomByDelta = (room: FloorPlanRoom, dx: number, dy: number) => {
@@ -1183,6 +1466,570 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
         cx: room.cx + dx,
         cy: room.cy + dy,
       });
+    }
+  };
+
+  const relocateRoomsByDelta = (targetRooms: FloorPlanRoom[], dx: number, dy: number) => {
+    const map = new Map(targetRooms.map((r) => [r.id, r]));
+    setRooms((prev) =>
+      prev.map((r) => {
+        if (!map.has(r.id)) return r;
+        if (r.shapeType === 'polygon' && r.points) {
+          return {
+            ...r,
+            cx: r.cx + dx,
+            cy: r.cy + dy,
+            points: r.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+          };
+        }
+        return { ...r, cx: r.cx + dx, cy: r.cy + dy };
+      })
+    );
+  };
+
+  const toggleRoomSelection = (roomId: string, additive: boolean) => {
+    if (!additive) {
+      setSelectedRoomIds([roomId]);
+      return;
+    }
+    setSelectedRoomIds((prev) =>
+      prev.includes(roomId) ? prev.filter((id) => id !== roomId) : [...prev, roomId]
+    );
+  };
+
+  // Merge Shift-clicked / multi-selected shapes into one continuous Polygon shape
+  const handleMergeSelectedRooms = () => {
+    if (!activeSheet) return;
+    const targets = rooms.filter(
+      (r) => selectedRoomIds.includes(r.id) && r.sheetId === activeSheet.id
+    );
+    if (targets.length < 2) {
+      onNotify?.('Select at least 2 shapes on the active sheet (Shift+Click) to merge.');
+      return;
+    }
+
+    const { points, hadDisjointBridge } = mergeRoomsToWorldPolygon(targets);
+    if (points.length < 3) {
+      onNotify?.('Could not merge selected shapes — invalid geometry.');
+      return;
+    }
+
+    const centroid = computePolygonCentroid(points);
+    const primary = targets[0];
+    const customNames = targets
+      .map((r) => r.roomName.trim())
+      .filter((n) => n && !/^Room \d+$/i.test(n));
+    const mergedName =
+      customNames.length >= 2 && `${customNames[0]} + ${customNames[1]}`.length <= 30
+        ? `${customNames[0]} + ${customNames[1]}`
+        : customNames[0] || primary.roomName;
+
+    const mergedRoom: FloorPlanRoom = {
+      id: `fp_room_merged_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      sheetId: activeSheet.id,
+      floor: primary.floor,
+      roomName: mergedName,
+      shapeType: 'polygon',
+      color: primary.color,
+      rotationDeg: 0,
+      cx: centroid.x,
+      cy: centroid.y,
+      points,
+    };
+
+    const mergeSet = new Set(targets.map((t) => t.id));
+    const firstIdx = rooms.findIndex((r) => mergeSet.has(r.id));
+    setRooms((prev) => {
+      const remaining = prev.filter((r) => !mergeSet.has(r.id));
+      const insertAt = Math.max(0, Math.min(remaining.length, firstIdx));
+      return [...remaining.slice(0, insertAt), mergedRoom, ...remaining.slice(insertAt)];
+    });
+    setSelectedRoomIds([mergedRoom.id]);
+    setHoveredRoomId(mergedRoom.id);
+    setRectToolPanel('none');
+
+    const m = computeRoomMetrics(mergedRoom, activeSheet.pixelsPerMeter);
+    onNotify?.(
+      `Merged ${targets.length} shapes into "${mergedRoom.roomName}" (${m.areaSqm.toFixed(2)} m²)${
+        hadDisjointBridge ? ' (disjoint shapes bridged)' : ''
+      }.`
+    );
+  };
+
+  const persistRectSubdivision = (
+    roomId: string,
+    cols: number,
+    rowsCount: number,
+    colSplits: number[],
+    rowSplits: number[]
+  ) => {
+    handleUpdateRoom(roomId, {
+      subdivision: {
+        cols,
+        rows: rowsCount,
+        colSplits,
+        rowSplits,
+      },
+    });
+  };
+
+  const persistPolySubdivision = (
+    roomId: string,
+    edgeIdx: number,
+    sectionCount: number,
+    splits: number[]
+  ) => {
+    handleUpdateRoom(roomId, {
+      polySubdivision: {
+        edgeIdx,
+        sectionCount,
+        splits,
+      },
+    });
+  };
+
+  const persistCircleSubdivision = (
+    roomId: string,
+    sectors: number,
+    rings: number,
+    angleSplitsDeg: number[],
+    ringSplits: number[]
+  ) => {
+    handleUpdateRoom(roomId, {
+      circleSubdivision: {
+        sectors,
+        rings,
+        angleSplitsDeg,
+        ringSplits,
+      },
+    });
+  };
+
+  const selectPolySubdivisionEdge = (edgeIdx: number, targetRoom?: FloorPlanRoom | null) => {
+    setPolyExtrudeEdgeIdx(edgeIdx);
+    const roomToSave = targetRoom ?? selectedRoom;
+    if (roomToSave && roomToSave.shapeType === 'polygon') {
+      persistPolySubdivision(
+        roomToSave.id,
+        edgeIdx,
+        polyExtrudeSectionCount,
+        normalizeSplits(polyExtrudeSplits, polyExtrudeSectionCount, 0.05)
+      );
+    }
+  };
+
+  const updateSubdivideCols = (nextColsRaw: number, targetRoom?: FloorPlanRoom | null) => {
+    const c = Math.max(1, Math.min(12, Math.round(nextColsRaw)));
+    const nextColSplits = Array.from({ length: Math.max(0, c - 1) }, (_, i) => (i + 1) / c);
+    setSubdivideCols(c);
+    setSubdivideColSplits(nextColSplits);
+    if (extrudeSide === 'top' || extrudeSide === 'bottom') {
+      setExtrudeSelectedSections((prev) => {
+        const filtered = prev.filter((idx) => idx >= 0 && idx < c);
+        return filtered.length > 0 ? filtered : [0];
+      });
+    }
+    const roomToSave = targetRoom ?? selectedRoom;
+    if (roomToSave && (roomToSave.shapeType === 'rect' || roomToSave.shapeType === 'polygon')) {
+      persistRectSubdivision(roomToSave.id, c, subdivideRows, nextColSplits, subdivideRowSplits);
+    }
+  };
+
+  const updateSubdivideRows = (nextRowsRaw: number, targetRoom?: FloorPlanRoom | null) => {
+    const r = Math.max(1, Math.min(12, Math.round(nextRowsRaw)));
+    const nextRowSplits = Array.from({ length: Math.max(0, r - 1) }, (_, i) => (i + 1) / r);
+    setSubdivideRows(r);
+    setSubdivideRowSplits(nextRowSplits);
+    if (extrudeSide === 'left' || extrudeSide === 'right') {
+      setExtrudeSelectedSections((prev) => {
+        const filtered = prev.filter((idx) => idx >= 0 && idx < r);
+        return filtered.length > 0 ? filtered : [0];
+      });
+    }
+    const roomToSave = targetRoom ?? selectedRoom;
+    if (roomToSave && (roomToSave.shapeType === 'rect' || roomToSave.shapeType === 'polygon')) {
+      persistRectSubdivision(roomToSave.id, subdivideCols, r, subdivideColSplits, nextRowSplits);
+    }
+  };
+
+  const updatePolyEdgeSections = (nextCountRaw: number, targetRoom?: FloorPlanRoom | null) => {
+    const c = Math.max(1, Math.min(8, Math.round(nextCountRaw)));
+    const nextSplits = Array.from({ length: Math.max(0, c - 1) }, (_, i) => (i + 1) / c);
+    setPolyExtrudeSectionCount(c);
+    setPolyExtrudeSplits(nextSplits);
+    setPolyExtrudeSelectedSections((prev) => {
+      const filtered = prev.filter((idx) => idx >= 0 && idx < c);
+      return filtered.length > 0 ? filtered : [0];
+    });
+    const roomToSave = targetRoom ?? selectedRoom;
+    if (roomToSave && roomToSave.shapeType === 'polygon') {
+      persistPolySubdivision(roomToSave.id, polyExtrudeEdgeIdx, c, nextSplits);
+    }
+  };
+
+  const updateCircleSectors = (nextSectorsRaw: number, targetRoom?: FloorPlanRoom | null) => {
+    const s = Math.max(1, Math.min(16, Math.round(nextSectorsRaw)));
+    const nextAngles =
+      s > 1 ? Array.from({ length: s }, (_, i) => Number(((i * 360) / s).toFixed(2))) : [];
+    setCircleSubSectors(s);
+    setCircleAngleSplitsDeg(nextAngles);
+    const roomToSave = targetRoom ?? selectedRoom;
+    if (roomToSave && roomToSave.shapeType === 'circle') {
+      persistCircleSubdivision(roomToSave.id, s, circleSubRings, nextAngles, circleRingSplits);
+    }
+  };
+
+  const updateCircleRings = (nextRingsRaw: number, targetRoom?: FloorPlanRoom | null) => {
+    const r = Math.max(1, Math.min(4, Math.round(nextRingsRaw)));
+    const nextRings = Array.from({ length: Math.max(0, r - 1) }, (_, i) => (i + 1) / r);
+    setCircleSubRings(r);
+    setCircleRingSplits(nextRings);
+    const roomToSave = targetRoom ?? selectedRoom;
+    if (roomToSave && roomToSave.shapeType === 'circle') {
+      persistCircleSubdivision(roomToSave.id, circleSubSectors, r, circleAngleSplitsDeg, nextRings);
+    }
+  };
+
+  const handleSelectSideForExtrude = (side: RectSide) => {
+    setExtrudeSide(side);
+    const maxSec = side === 'top' || side === 'bottom' ? subdivideCols : subdivideRows;
+    setExtrudeSelectedSections((prev) => {
+      const filtered = prev.filter((idx) => idx >= 0 && idx < maxSec);
+      return filtered.length > 0 ? filtered : [0];
+    });
+  };
+
+  const handleToggleExtrudeSection = (secIdx: number, multi: boolean) => {
+    setExtrudeProfile('section');
+    setExtrudeSelectedSections((prev) => {
+      if (!multi) return [secIdx];
+      if (prev.includes(secIdx)) {
+        return prev.length > 1 ? prev.filter((i) => i !== secIdx) : prev;
+      }
+      return [...prev, secIdx].sort((a, b) => a - b);
+    });
+  };
+
+  const handleSelectGridCellForExtrude = (row: number, col: number, multi: boolean) => {
+    setExtrudeProfile('section');
+    let targetSide: RectSide = extrudeSide;
+    const touchesTop = row === 0;
+    const touchesBottom = row === subdivideRows - 1;
+    const touchesLeft = col === 0;
+    const touchesRight = col === subdivideCols - 1;
+
+    const currentTouches =
+      (targetSide === 'top' && touchesTop) ||
+      (targetSide === 'bottom' && touchesBottom) ||
+      (targetSide === 'left' && touchesLeft) ||
+      (targetSide === 'right' && touchesRight);
+
+    if (!currentTouches) {
+      if (touchesRight) targetSide = 'right';
+      else if (touchesBottom) targetSide = 'bottom';
+      else if (touchesLeft) targetSide = 'left';
+      else if (touchesTop) targetSide = 'top';
+    }
+
+    const secIdx = targetSide === 'top' || targetSide === 'bottom' ? col : row;
+    if (targetSide !== extrudeSide) {
+      setExtrudeSide(targetSide);
+      setExtrudeSelectedSections([secIdx]);
+    } else {
+      handleToggleExtrudeSection(secIdx, multi);
+    }
+  };
+
+  // Subdivide selected Rectangle, Polygon, or Circle into editable child rooms
+  const handleSubdivideSelectedShape = (cols = subdivideCols, rowsCount = subdivideRows) => {
+    if (!selectedRoom || !activeSheet) return;
+    const ppm = activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
+    const gapVal = parseFloat(subdivideGapInput) || 0;
+    const gapPx = Math.max(0, gapVal * (dimUnit === 'ft' ? 0.3048 : 1) * ppm);
+    const parentColorIdx = ROOM_PALETTE.indexOf(selectedRoom.color);
+    const baseOffset = parentColorIdx >= 0 ? parentColorIdx : rooms.length;
+    let created: FloorPlanRoom[] = [];
+    let summaryDesc = '';
+
+    if (selectedRoom.shapeType === 'rect') {
+      const cells = computeSubdividedRectsWithSplits(
+        selectedRoom,
+        subdivideColSplits,
+        subdivideRowSplits,
+        cols,
+        rowsCount,
+        gapPx
+      );
+      if (cells.length <= 1) {
+        onNotify?.('Choose at least 2 columns or 2 rows to subdivide.');
+        return;
+      }
+      created = cells.map((cell, idx) => ({
+        id: `fp_room_sub_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        sheetId: selectedRoom.sheetId,
+        floor: selectedRoom.floor,
+        roomName: `${selectedRoom.roomName} · ${idx + 1}`,
+        shapeType: 'rect',
+        color: ROOM_PALETTE[(baseOffset + idx) % ROOM_PALETTE.length],
+        rotationDeg: cell.rotationDeg,
+        cx: cell.cx,
+        cy: cell.cy,
+        widthPx: cell.widthPx,
+        heightPx: cell.heightPx,
+      }));
+      summaryDesc = `${created.length} rectangles (${cols}×${rowsCount})`;
+    } else if (selectedRoom.shapeType === 'polygon') {
+      const cells = computeSubdividedPolygonsWithSplits(
+        selectedRoom,
+        subdivideColSplits,
+        subdivideRowSplits,
+        cols,
+        rowsCount,
+        gapPx
+      );
+      if (cells.length <= 1) {
+        onNotify?.('Increase columns/rows (at least 2×1 or 1×2) to subdivide polygon.');
+        return;
+      }
+      created = cells.map((cell, idx) => ({
+        id: `fp_room_psub_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        sheetId: selectedRoom.sheetId,
+        floor: selectedRoom.floor,
+        roomName: `${selectedRoom.roomName} · ${idx + 1}`,
+        shapeType: 'polygon',
+        color: ROOM_PALETTE[(baseOffset + idx) % ROOM_PALETTE.length],
+        rotationDeg: cell.rotationDeg,
+        cx: cell.cx,
+        cy: cell.cy,
+        points: cell.points,
+      }));
+      summaryDesc = `${created.length} polygon zones (${cols}×${rowsCount})`;
+    } else if (selectedRoom.shapeType === 'circle') {
+      const wedges = computeSubdividedCircleWedges(
+        selectedRoom,
+        circleSubSectors,
+        circleSubRings,
+        circleAngleSplitsDeg,
+        circleRingSplits,
+        gapPx
+      );
+      if (wedges.length <= 1) {
+        onNotify?.('Choose at least 2 sectors or 2 concentric rings to subdivide circle.');
+        return;
+      }
+      created = wedges.map((wedge, idx) => ({
+        id: `fp_room_csub_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        sheetId: selectedRoom.sheetId,
+        floor: selectedRoom.floor,
+        roomName: `${selectedRoom.roomName} · ${idx + 1}`,
+        shapeType: 'polygon',
+        color: ROOM_PALETTE[(baseOffset + idx) % ROOM_PALETTE.length],
+        rotationDeg: wedge.rotationDeg,
+        cx: wedge.cx,
+        cy: wedge.cy,
+        points: wedge.points,
+      }));
+      summaryDesc = `${created.length} sectors (${circleSubSectors} radial × ${circleSubRings} rings)`;
+    }
+
+    if (created.length <= 1) return;
+    const targetIdx = rooms.findIndex((r) => r.id === selectedRoom.id);
+    setRooms((prev) => {
+      const idx = targetIdx >= 0 ? targetIdx : prev.length;
+      return [...prev.slice(0, idx), ...created, ...prev.slice(idx + 1)];
+    });
+    setSelectedRoomIds([created[0].id]);
+    setHoveredRoomId(created[0].id);
+    setRectToolPanel('none');
+    onNotify?.(`Subdivided "${selectedRoom.roomName}" into ${summaryDesc}.`);
+  };
+
+  // Alias preserved for rectangle quick-split calls
+  const handleSubdivideRect = handleSubdivideSelectedShape;
+
+  // Extrude selected Rectangle face, wing bay, OR selected subdivided section(s)
+  const applyRectExtrusionPx = (
+    room: FloorPlanRoom,
+    side: RectSide,
+    depthPx: number,
+    profile: ActiveExtrudeProfile,
+    spanPct: number,
+    selectedSections = extrudeSelectedSections
+  ) => {
+    const res =
+      profile === 'section'
+        ? computeRectSectionExtrusion(
+            room,
+            side,
+            depthPx,
+            side === 'top' || side === 'bottom' ? subdivideCols : subdivideRows,
+            side === 'top' || side === 'bottom' ? subdivideColSplits : subdivideRowSplits,
+            selectedSections
+          )
+        : computeRectExtrusion(room, side, depthPx, profile, spanPct);
+    if (!res) return;
+
+    const preservedGridSub = {
+      cols: subdivideCols,
+      rows: subdivideRows,
+      colSplits: normalizeSplits(subdivideColSplits, subdivideCols, 0.05),
+      rowSplits: normalizeSplits(subdivideRowSplits, subdivideRows, 0.05),
+    };
+
+    if (res.shapeType === 'rect') {
+      handleUpdateRoom(room.id, {
+        cx: res.cx,
+        cy: res.cy,
+        widthPx: res.widthPx,
+        heightPx: res.heightPx,
+        rotationDeg: res.rotationDeg,
+        subdivision: preservedGridSub,
+      });
+    } else {
+      // Pick the longest extruded edge along the extruded side direction so edge section sliders also remain editable
+      const pts = res.points;
+      const n = pts.length;
+      let sArea = 0;
+      for (let i = 0; i < n; i++) {
+        const p1 = pts[i];
+        const p2 = pts[(i + 1) % n];
+        sArea += p1.x * p2.y - p2.x * p1.y;
+      }
+      const areaSign = sArea >= 0 ? 1 : -1;
+      const targetNx = side === 'right' ? 1 : side === 'left' ? -1 : 0;
+      const targetNy = side === 'bottom' ? 1 : side === 'top' ? -1 : 0;
+      let bestEdgeIdx = 0;
+      let bestScore = -Infinity;
+      for (let i = 0; i < n; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % n];
+        const ex = b.x - a.x;
+        const ey = b.y - a.y;
+        const eLen = Math.hypot(ex, ey) || 1;
+        const lnx = (ey / eLen) * areaSign;
+        const lny = (-ex / eLen) * areaSign;
+        const dot = lnx * targetNx + lny * targetNy;
+        if (dot > 0.7) {
+          const score = dot * 1000 + eLen;
+          if (score > bestScore) {
+            bestScore = score;
+            bestEdgeIdx = i;
+          }
+        }
+      }
+      const sideSecCount = Math.max(
+        2,
+        Math.min(8, side === 'top' || side === 'bottom' ? subdivideCols : subdivideRows)
+      );
+      const nextEdgeSplits = Array.from(
+        { length: Math.max(0, sideSecCount - 1) },
+        (_, i) => (i + 1) / sideSecCount
+      );
+      setPolyExtrudeEdgeIdx(bestEdgeIdx);
+      setPolyExtrudeSectionCount(sideSecCount);
+      setPolyExtrudeSplits(nextEdgeSplits);
+      setPolyExtrudeSelectedSections([0]);
+
+      handleUpdateRoom(room.id, {
+        shapeType: 'polygon',
+        cx: res.cx,
+        cy: res.cy,
+        points: res.points,
+        rotationDeg: res.rotationDeg,
+        widthPx: undefined,
+        heightPx: undefined,
+        subdivision: preservedGridSub,
+        polySubdivision: {
+          edgeIdx: bestEdgeIdx,
+          sectionCount: sideSecCount,
+          splits: nextEdgeSplits,
+        },
+      });
+    }
+    const ppm = activeSheet?.pixelsPerMeter || 40;
+    const distM = (depthPx / ppm).toFixed(2);
+    const label =
+      profile === 'full'
+        ? 'face'
+        : profile === 'section'
+        ? `section ${selectedSections.map((i) => i + 1).join('+')}`
+        : `${profile} wing`;
+    onNotify?.(`Extruded ${side} ${label} by ${distM} m (subdivision sliders preserved).`);
+  };
+
+  const applyPolygonExtrusionPx = (
+    room: FloorPlanRoom,
+    edgeIndex: number,
+    depthPx: number,
+    sectionCount = polyExtrudeSectionCount,
+    splits = polyExtrudeSplits,
+    selectedSections = polyExtrudeSelectedSections
+  ) => {
+    const res = computePolygonEdgeExtrusion(
+      room,
+      edgeIndex,
+      depthPx,
+      sectionCount,
+      splits,
+      selectedSections
+    );
+    if (!res || res.shapeType !== 'polygon') return;
+    const nNext = res.points.length;
+    const safeEdgeIdx = nNext > 0 ? ((edgeIndex % nNext) + nNext) % nNext : 0;
+    const normPoly = normalizeSplits(splits, sectionCount, 0.05);
+    const preservedGridSub = room.subdivision || {
+      cols: subdivideCols,
+      rows: subdivideRows,
+      colSplits: normalizeSplits(subdivideColSplits, subdivideCols, 0.05),
+      rowSplits: normalizeSplits(subdivideRowSplits, subdivideRows, 0.05),
+    };
+    setPolyExtrudeEdgeIdx(safeEdgeIdx);
+    handleUpdateRoom(room.id, {
+      cx: res.cx,
+      cy: res.cy,
+      points: res.points,
+      rotationDeg: res.rotationDeg,
+      subdivision: preservedGridSub,
+      polySubdivision: {
+        edgeIdx: safeEdgeIdx,
+        sectionCount,
+        splits: normPoly,
+      },
+    });
+    const ppm = activeSheet?.pixelsPerMeter || 40;
+    const distM = (depthPx / ppm).toFixed(2);
+    onNotify?.(
+      `Extruded edge E${edgeIndex + 1} (${selectedSections.map((i) => `S${i + 1}`).join('+')}) by ${distM} m.`
+    );
+  };
+
+  const handleApplyNumericExtrude = () => {
+    if (!selectedRoom || !activeSheet) return;
+    const val = parseFloat(extrudeDepthInput);
+    if (isNaN(val) || Math.abs(val) < 0.01) {
+      onNotify?.('Enter a non-zero extrusion depth.');
+      return;
+    }
+    const ppm = activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
+    const depthPx = val * (dimUnit === 'ft' ? 0.3048 : 1) * ppm;
+    if (selectedRoom.shapeType === 'rect') {
+      applyRectExtrusionPx(
+        selectedRoom,
+        extrudeSide,
+        depthPx,
+        extrudeProfile,
+        extrudeSpanPct,
+        extrudeSelectedSections
+      );
+    } else if (selectedRoom.shapeType === 'polygon') {
+      applyPolygonExtrusionPx(
+        selectedRoom,
+        polyExtrudeEdgeIdx,
+        depthPx,
+        polyExtrudeSectionCount,
+        polyExtrudeSplits,
+        polyExtrudeSelectedSections
+      );
     }
   };
 
@@ -1296,7 +2143,7 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     }
 
     setRooms((prev) => [...prev, newRoom]);
-    setSelectedRoomId(newRoom.id);
+    setSelectedRoomIds([newRoom.id]);
     setHoveredRoomId(newRoom.id);
 
     // If auto-extract is enabled and no embedded PDF text matched inside this shape, try Vision crop async
@@ -1348,7 +2195,7 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     });
 
     setRooms((prev) => [...prev, ...created]);
-    setSelectedRoomId(created[0].id);
+    setSelectedRoomIds([created[0].id]);
     setActiveTool('select');
     onNotify?.(
       `Extracted ${created.length} room labels & dimensions via ${sourceLabel}. Drag boxes to align walls.`
@@ -1581,7 +2428,7 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
 
       if (createdRooms.length > 0) {
         setRooms((prev) => [...prev, ...createdRooms]);
-        setSelectedRoomId(createdRooms[0].id);
+        setSelectedRoomIds([createdRooms[0].id]);
         setActiveTool('select');
         onNotify?.(
           `Auto-mapped ${createdRooms.length} rooms with labels & dimensions (Scale: ${effectivePpm.toFixed(1)} px/m).`
@@ -1763,6 +2610,26 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
       return;
     }
 
+    if (activeTool === 'measure') {
+      if (measureCompleted) {
+        setMeasurePoints([pt]);
+        setMeasureClosed(false);
+        setMeasureCompleted(false);
+        return;
+      }
+      if (measurePoints.length >= 3) {
+        const first = measurePoints[0];
+        const dist = Math.hypot(pt.x - first.x, pt.y - first.y);
+        if (dist <= 16 / zoom) {
+          setMeasureClosed(true);
+          setMeasureCompleted(true);
+          return;
+        }
+      }
+      setMeasurePoints((prev) => [...prev, pt]);
+      return;
+    }
+
     if (activeTool === 'polygon') {
       if (polyPoints.length >= 3) {
         const first = polyPoints[0];
@@ -1777,13 +2644,30 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     }
 
     if (activeTool === 'rect') {
-      setSelectedRoomId(null);
+      if (e.shiftKey) {
+        clickedRoomOnDownRef.current = null;
+        dragSessionRef.current = {
+          kind: 'marquee-select',
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startPan: { ...pan },
+          startImgPt: pt,
+        };
+        setMarqueeBox({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
+        return;
+      }
+      const hitRoomId = clickedRoomOnDownRef.current;
+      clickedRoomOnDownRef.current = null;
+      if (!hitRoomId) {
+        setSelectedRoomIds([]);
+      }
       dragSessionRef.current = {
         kind: 'draw-rect',
         startClientX: e.clientX,
         startClientY: e.clientY,
         startPan: { ...pan },
         startImgPt: pt,
+        pendingSelectRoomId: hitRoomId || undefined,
       };
       setRectDraft({
         cx: pt.x,
@@ -1796,20 +2680,48 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     }
 
     if (activeTool === 'circle') {
-      setSelectedRoomId(null);
+      if (e.shiftKey) {
+        clickedRoomOnDownRef.current = null;
+        dragSessionRef.current = {
+          kind: 'marquee-select',
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startPan: { ...pan },
+          startImgPt: pt,
+        };
+        setMarqueeBox({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
+        return;
+      }
+      const hitRoomId = clickedRoomOnDownRef.current;
+      clickedRoomOnDownRef.current = null;
+      if (!hitRoomId) {
+        setSelectedRoomIds([]);
+      }
       dragSessionRef.current = {
         kind: 'draw-circle',
         startClientX: e.clientX,
         startClientY: e.clientY,
         startPan: { ...pan },
         startImgPt: pt,
+        pendingSelectRoomId: hitRoomId || undefined,
       };
       setCircleDraft({ cx: pt.x, cy: pt.y, radiusPx: 0 });
       return;
     }
 
     if (activeTool === 'select') {
-      setSelectedRoomId(null);
+      if (e.shiftKey) {
+        dragSessionRef.current = {
+          kind: 'marquee-select',
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startPan: { ...pan },
+          startImgPt: pt,
+        };
+        setMarqueeBox({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
+        return;
+      }
+      setSelectedRoomIds([]);
       dragSessionRef.current = {
         kind: 'pan',
         startClientX: e.clientX,
@@ -1824,6 +2736,9 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     if (activeTool === 'polygon' && polyPoints.length >= 3) {
       e.preventDefault();
       finalizePolygon(polyPoints);
+    } else if (activeTool === 'measure' && measurePoints.length >= 2) {
+      e.preventDefault();
+      setMeasureCompleted(true);
     }
   };
 
@@ -1835,17 +2750,150 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
       | 'rotate-room'
       | 'resize-rect-corner'
       | 'resize-rect-edge'
+      | 'extrude-rect-edge'
+      | 'extrude-poly-edge'
+      | 'slide-subdivide-col'
+      | 'slide-subdivide-row'
+      | 'slide-poly-edge-split'
+      | 'slide-circle-angle'
+      | 'slide-circle-ring'
       | 'resize-circle'
       | 'move-poly-vertex',
-    handleIndex?: number
+    handleIndex?: number,
+    side?: RectSide,
+    polyEdgeIndex?: number
   ) => {
     if (e.button !== 0 || e.altKey) return;
-    // Allow dragging/selecting existing shapes when in select tool OR when clicking inside selected room handles
-    if (activeTool !== 'select' && kind === 'move-room') return;
+
+    // Shift+Click on any shape toggles multi-selection (works in select, rect, circle)
+    if (
+      kind === 'move-room' &&
+      e.shiftKey &&
+      activeTool !== 'polygon' &&
+      activeTool !== 'calibrate' &&
+      activeTool !== 'measure'
+    ) {
+      e.stopPropagation();
+      toggleRoomSelection(room.id, true);
+      return;
+    }
+
+    // Allow clicking existing shapes in rect/circle tools to select them if user doesn't drag-draw
+    if (activeTool !== 'select' && kind === 'move-room') {
+      if (activeTool === 'rect' || activeTool === 'circle') {
+        clickedRoomOnDownRef.current = room.id;
+      }
+      return;
+    }
     e.stopPropagation();
     const pt = clientToImagePoint(e.clientX, e.clientY);
     if (!pt) return;
-    setSelectedRoomId(room.id);
+
+    // If dragging one of multiple already-selected shapes, keep the multi-selection intact and move all together
+    const alreadyMulti =
+      kind === 'move-room' && selectedRoomIds.length > 1 && selectedRoomIds.includes(room.id);
+    if (!alreadyMulti) {
+      setSelectedRoomIds([room.id]);
+    }
+    if (kind === 'extrude-rect-edge' && side) {
+      if (extrudeProfile === 'section' && handleIndex !== undefined) {
+        if (e.shiftKey && extrudeSide === side) {
+          handleToggleExtrudeSection(handleIndex, true);
+        } else {
+          setExtrudeSide(side);
+          setExtrudeSelectedSections([handleIndex]);
+        }
+      } else {
+        setExtrudeSide(side);
+      }
+      setExtrudeDragPreview({ side, depthPx: 0 });
+    }
+    if (kind === 'extrude-poly-edge' && polyEdgeIndex !== undefined) {
+      if (handleIndex !== undefined) {
+        if (e.shiftKey && polyExtrudeEdgeIdx === polyEdgeIndex) {
+          setPolyExtrudeSelectedSections((prev) =>
+            prev.includes(handleIndex)
+              ? prev.length > 1
+                ? prev.filter((i) => i !== handleIndex)
+                : prev
+              : [...prev, handleIndex].sort((a, b) => a - b)
+          );
+        } else {
+          setPolyExtrudeEdgeIdx(polyEdgeIndex);
+          setPolyExtrudeSelectedSections([handleIndex]);
+        }
+      } else {
+        setPolyExtrudeEdgeIdx(polyEdgeIndex);
+      }
+      setExtrudeDragPreview({ polyEdgeIndex, depthPx: 0 });
+    }
+
+    // Detect abutting subdivided rectangle neighbors sharing this edge when Sync Shared Edges is active
+    let sharedEdgeNeighbors:
+      | { room: FloorPlanRoom; edge: 'left' | 'right' | 'top' | 'bottom' }[]
+      | undefined;
+    if (
+      kind === 'resize-rect-edge' &&
+      syncSharedEdges &&
+      room.shapeType === 'rect' &&
+      handleIndex !== undefined &&
+      activeSheet
+    ) {
+      const hw = (room.widthPx || 40) / 2;
+      const hh = (room.heightPx || 40) / 2;
+      const rad = (-room.rotationDeg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const edgeNames: ('top' | 'right' | 'bottom' | 'left')[] = ['top', 'right', 'bottom', 'left'];
+      const oppEdgeMap: Record<'top' | 'right' | 'bottom' | 'left', 'top' | 'right' | 'bottom' | 'left'> = {
+        top: 'bottom',
+        bottom: 'top',
+        left: 'right',
+        right: 'left',
+      };
+      const targetEdge = edgeNames[handleIndex] || 'right';
+      const expectedOpp = oppEdgeMap[targetEdge];
+      const tol = 4;
+
+      const found: { room: FloorPlanRoom; edge: 'left' | 'right' | 'top' | 'bottom' }[] = [];
+      for (const other of rooms) {
+        if (other.id === room.id || other.sheetId !== room.sheetId || other.shapeType !== 'rect') continue;
+        const rotDiff = Math.abs(normalizeDeg(other.rotationDeg - room.rotationDeg));
+        if (rotDiff > 1 && rotDiff < 359) continue;
+        const dx = other.cx - room.cx;
+        const dy = other.cy - room.cy;
+        const olx = dx * cos - dy * sin;
+        const oly = dx * sin + dy * cos;
+        const ohw = (other.widthPx || 40) / 2;
+        const ohh = (other.heightPx || 40) / 2;
+
+        if (targetEdge === 'right' || targetEdge === 'left') {
+          const yOverlap = Math.min(hh, oly + ohh) - Math.max(-hh, oly - ohh);
+          if (yOverlap < 8) continue;
+          const dist =
+            targetEdge === 'right'
+              ? Math.abs(hw - (olx - ohw))
+              : Math.abs(-hw - (olx + ohw));
+          if (dist <= tol) {
+            found.push({ room: { ...other }, edge: expectedOpp });
+          }
+        } else {
+          const xOverlap = Math.min(hw, olx + ohw) - Math.max(-hw, olx - ohw);
+          if (xOverlap < 8) continue;
+          const dist =
+            targetEdge === 'bottom'
+              ? Math.abs(hh - (oly - ohh))
+              : Math.abs(-hh - (oly + ohh));
+          if (dist <= tol) {
+            found.push({ room: { ...other }, edge: expectedOpp });
+          }
+        }
+      }
+      if (found.length > 0) {
+        sharedEdgeNeighbors = found;
+      }
+    }
+
     dragSessionRef.current = {
       kind,
       startClientX: e.clientX,
@@ -1856,7 +2904,15 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
         ...room,
         points: room.points ? room.points.map((p) => ({ ...p })) : undefined,
       },
+      multiRoomSnapshots: alreadyMulti
+        ? rooms
+            .filter((r) => selectedRoomIds.includes(r.id))
+            .map((r) => ({ ...r, points: r.points ? r.points.map((p) => ({ ...p })) : undefined }))
+        : undefined,
+      sharedEdgeNeighbors,
       handleIndex,
+      extrudeSide: side,
+      polyEdgeIndex,
     };
   };
 
@@ -1876,6 +2932,16 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     }
 
     if (!pt) return;
+
+    if (session.kind === 'marquee-select') {
+      setMarqueeBox({
+        x1: session.startImgPt.x,
+        y1: session.startImgPt.y,
+        x2: pt.x,
+        y2: pt.y,
+      });
+      return;
+    }
 
     if (session.kind === 'draw-rect') {
       const rot = normalizeDeg(-activeSheet.canvasRotationDeg);
@@ -1910,11 +2976,153 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     const snap = session.roomSnapshot;
     if (!snap) return;
 
+    if (session.kind === 'slide-subdivide-col' && session.handleIndex !== undefined) {
+      let rawFrac = 0.5;
+      let spanW = 40;
+      if (snap.shapeType === 'polygon' && snap.points && snap.points.length >= 3) {
+        const localPt = rotatePointAround(pt, { x: snap.cx, y: snap.cy }, -snap.rotationDeg);
+        const box = getWorldPolygonBoundingBox(snap.points);
+        spanW = Math.max(12, box.maxX - box.minX);
+        rawFrac = (localPt.x - box.minX) / spanW;
+      } else {
+        spanW = snap.widthPx || 40;
+        const rad = (-snap.rotationDeg * Math.PI) / 180;
+        const dx = pt.x - snap.cx;
+        const dy = pt.y - snap.cy;
+        const lx = dx * Math.cos(rad) - dy * Math.sin(rad);
+        rawFrac = (lx + spanW / 2) / spanW;
+      }
+      const minSpan = Math.min(0.08, Math.max(0.03, 10 / Math.max(20, spanW)));
+      const idx = session.handleIndex;
+      const cur = normalizeSplits(subdivideColSplits, subdivideCols, minSpan);
+      const low = idx === 0 ? minSpan : cur[idx - 1] + minSpan;
+      const high = idx === cur.length - 1 ? 1 - minSpan : cur[idx + 1] - minSpan;
+      cur[idx] = Math.max(low, Math.min(high, rawFrac));
+      const nextSplits = [...cur];
+      setSubdivideColSplits(nextSplits);
+      persistRectSubdivision(snap.id, subdivideCols, subdivideRows, nextSplits, subdivideRowSplits);
+      return;
+    }
+
+    if (session.kind === 'slide-subdivide-row' && session.handleIndex !== undefined) {
+      let rawFrac = 0.5;
+      let spanH = 40;
+      if (snap.shapeType === 'polygon' && snap.points && snap.points.length >= 3) {
+        const localPt = rotatePointAround(pt, { x: snap.cx, y: snap.cy }, -snap.rotationDeg);
+        const box = getWorldPolygonBoundingBox(snap.points);
+        spanH = Math.max(12, box.maxY - box.minY);
+        rawFrac = (localPt.y - box.minY) / spanH;
+      } else {
+        spanH = snap.heightPx || 40;
+        const rad = (-snap.rotationDeg * Math.PI) / 180;
+        const dx = pt.x - snap.cx;
+        const dy = pt.y - snap.cy;
+        const ly = dx * Math.sin(rad) + dy * Math.cos(rad);
+        rawFrac = (ly + spanH / 2) / spanH;
+      }
+      const minSpan = Math.min(0.08, Math.max(0.03, 10 / Math.max(20, spanH)));
+      const idx = session.handleIndex;
+      const cur = normalizeSplits(subdivideRowSplits, subdivideRows, minSpan);
+      const low = idx === 0 ? minSpan : cur[idx - 1] + minSpan;
+      const high = idx === cur.length - 1 ? 1 - minSpan : cur[idx + 1] - minSpan;
+      cur[idx] = Math.max(low, Math.min(high, rawFrac));
+      const nextSplits = [...cur];
+      setSubdivideRowSplits(nextSplits);
+      persistRectSubdivision(snap.id, subdivideCols, subdivideRows, subdivideColSplits, nextSplits);
+      return;
+    }
+
+    if (
+      session.kind === 'slide-circle-angle' &&
+      session.handleIndex !== undefined &&
+      circleSubSectors > 1
+    ) {
+      const idx = session.handleIndex;
+      const n = circleSubSectors;
+      const cur = normalizeAngleSplitsDeg(circleAngleSplitsDeg, n);
+      const minSpan = Math.min(12, 300 / Math.max(2, n));
+      let deg = ((Math.atan2(pt.y - snap.cy, pt.x - snap.cx) * 180) / Math.PI) - snap.rotationDeg;
+      deg = ((deg % 360) + 360) % 360;
+      const low = idx === 0 ? Math.max(0, cur[n - 1] - 360 + minSpan) : cur[idx - 1] + minSpan;
+      const high =
+        idx === n - 1 ? Math.min(359.5, 360 + cur[0] - minSpan) : cur[idx + 1] - minSpan;
+      const nextAngles = [...cur];
+      nextAngles[idx] = Number(Math.max(low, Math.min(high, deg)).toFixed(2));
+      setCircleAngleSplitsDeg(nextAngles);
+      persistCircleSubdivision(snap.id, circleSubSectors, circleSubRings, nextAngles, circleRingSplits);
+      return;
+    }
+
+    if (
+      session.kind === 'slide-circle-ring' &&
+      session.handleIndex !== undefined &&
+      circleSubRings > 1
+    ) {
+      const R = Math.max(8, snap.radiusPx || 40);
+      const rawFrac = Math.hypot(pt.x - snap.cx, pt.y - snap.cy) / R;
+      const minSpan = 0.14;
+      const idx = session.handleIndex;
+      const cur = normalizeSplits(circleRingSplits, circleSubRings, minSpan);
+      const low = idx === 0 ? minSpan : cur[idx - 1] + minSpan;
+      const high = idx === cur.length - 1 ? 1 - minSpan : cur[idx + 1] - minSpan;
+      cur[idx] = Math.max(low, Math.min(high, rawFrac));
+      const nextRings = [...cur];
+      setCircleRingSplits(nextRings);
+      persistCircleSubdivision(snap.id, circleSubSectors, circleSubRings, circleAngleSplitsDeg, nextRings);
+      return;
+    }
+
+    if (
+      session.kind === 'slide-poly-edge-split' &&
+      session.handleIndex !== undefined &&
+      session.polyEdgeIndex !== undefined &&
+      snap.points
+    ) {
+      const n = snap.points.length;
+      const eIdx = ((session.polyEdgeIndex % n) + n) % n;
+      const a = snap.points[eIdx];
+      const b = snap.points[(eIdx + 1) % n];
+      const localPt = rotatePointAround(pt, { x: snap.cx, y: snap.cy }, -snap.rotationDeg);
+      const ex = b.x - a.x;
+      const ey = b.y - a.y;
+      const lenSq = ex * ex + ey * ey || 1;
+      const rawFrac = ((localPt.x - a.x) * ex + (localPt.y - a.y) * ey) / lenSq;
+      const minSpan = 0.05;
+      const idx = session.handleIndex;
+      const cur = normalizeSplits(polyExtrudeSplits, polyExtrudeSectionCount, minSpan);
+      const low = idx === 0 ? minSpan : cur[idx - 1] + minSpan;
+      const high = idx === cur.length - 1 ? 1 - minSpan : cur[idx + 1] - minSpan;
+      cur[idx] = Math.max(low, Math.min(high, rawFrac));
+      const nextSplits = [...cur];
+      setPolyExtrudeSplits(nextSplits);
+      persistPolySubdivision(snap.id, eIdx, polyExtrudeSectionCount, nextSplits);
+      return;
+    }
+
     if (session.kind === 'move-room') {
       const delta = screenDeltaToImageDelta(
         e.clientX - session.startClientX,
         e.clientY - session.startClientY
       );
+      if (session.multiRoomSnapshots && session.multiRoomSnapshots.length > 1) {
+        const snapMap = new Map(session.multiRoomSnapshots.map((s) => [s.id, s]));
+        setRooms((prev) =>
+          prev.map((r) => {
+            const rs = snapMap.get(r.id);
+            if (!rs) return r;
+            if (rs.shapeType === 'polygon' && rs.points) {
+              return {
+                ...r,
+                cx: rs.cx + delta.x,
+                cy: rs.cy + delta.y,
+                points: rs.points.map((p) => ({ x: p.x + delta.x, y: p.y + delta.y })),
+              };
+            }
+            return { ...r, cx: rs.cx + delta.x, cy: rs.cy + delta.y };
+          })
+        );
+        return;
+      }
       if (snap.shapeType === 'polygon' && snap.points) {
         handleUpdateRoom(snap.id, {
           cx: snap.cx + delta.x,
@@ -1946,6 +3154,54 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
       return;
     }
 
+    if (session.kind === 'extrude-rect-edge' && session.extrudeSide) {
+      const rad = (-snap.rotationDeg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const dx = pt.x - session.startImgPt.x;
+      const dy = pt.y - session.startImgPt.y;
+      const ldx = dx * cos - dy * sin;
+      const ldy = dx * sin + dy * cos;
+      const s = session.extrudeSide;
+      const depthPx = s === 'top' ? -ldy : s === 'bottom' ? ldy : s === 'right' ? ldx : -ldx;
+      setExtrudeDragPreview({ side: s, depthPx });
+      return;
+    }
+
+    if (
+      session.kind === 'extrude-poly-edge' &&
+      session.polyEdgeIndex !== undefined &&
+      snap.points &&
+      snap.points.length >= 3
+    ) {
+      const pts = snap.points;
+      const n = pts.length;
+      const eIdx = ((session.polyEdgeIndex % n) + n) % n;
+      const a = pts[eIdx];
+      const b = pts[(eIdx + 1) % n];
+      const ex = b.x - a.x;
+      const ey = b.y - a.y;
+      const edgeLen = Math.hypot(ex, ey) || 1;
+      let sArea = 0;
+      for (let i = 0; i < n; i++) {
+        const p1 = pts[i];
+        const p2 = pts[(i + 1) % n];
+        sArea += p1.x * p2.y - p2.x * p1.y;
+      }
+      const areaSign = sArea >= 0 ? 1 : -1;
+      const lnx = (ey / edgeLen) * areaSign;
+      const lny = (-ex / edgeLen) * areaSign;
+
+      const rad = (-snap.rotationDeg * Math.PI) / 180;
+      const dx = pt.x - session.startImgPt.x;
+      const dy = pt.y - session.startImgPt.y;
+      const ldx = dx * Math.cos(rad) - dy * Math.sin(rad);
+      const ldy = dx * Math.sin(rad) + dy * Math.cos(rad);
+      const depthPx = ldx * lnx + ldy * lny;
+      setExtrudeDragPreview({ polyEdgeIndex: eIdx, depthPx });
+      return;
+    }
+
     // Opposite-corner or opposite-edge anchored Rectangle Resize in local rotated coords
     if (session.kind === 'resize-rect-corner' || session.kind === 'resize-rect-edge') {
       const rad = (-snap.rotationDeg * Math.PI) / 180;
@@ -1964,31 +3220,56 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
       let bottom = hh;
       const minSz = 12;
 
+      // Clamp edge movement so abutting shared neighbor rectangles never collapse below minSz
+      let minDeltaAllow = -Infinity;
+      let maxDeltaAllow = Infinity;
+      if (session.kind === 'resize-rect-edge' && session.sharedEdgeNeighbors?.length) {
+        const eIdx = session.handleIndex ?? 1;
+        for (const nb of session.sharedEdgeNeighbors) {
+          const nw = nb.room.widthPx || 40;
+          const nh = nb.room.heightPx || 40;
+          if (eIdx === 1) {
+            maxDeltaAllow = Math.min(maxDeltaAllow, nw - minSz);
+          } else if (eIdx === 3) {
+            minDeltaAllow = Math.max(minDeltaAllow, -(nw - minSz));
+          } else if (eIdx === 2) {
+            maxDeltaAllow = Math.min(maxDeltaAllow, nh - minSz);
+          } else {
+            minDeltaAllow = Math.max(minDeltaAllow, -(nh - minSz));
+          }
+        }
+      }
+
       if (session.kind === 'resize-rect-corner') {
         const cIdx = session.handleIndex ?? 2;
         if (cIdx === 0) {
-          // Top-Left
           left = Math.min(right - minSz, lx);
           top = Math.min(bottom - minSz, ly);
         } else if (cIdx === 1) {
-          // Top-Right
           right = Math.max(left + minSz, lx);
           top = Math.min(bottom - minSz, ly);
         } else if (cIdx === 2) {
-          // Bottom-Right
           right = Math.max(left + minSz, lx);
           bottom = Math.max(top + minSz, ly);
         } else {
-          // Bottom-Left
           left = Math.min(right - minSz, lx);
           bottom = Math.max(top + minSz, ly);
         }
       } else {
         const eIdx = session.handleIndex ?? 1;
-        if (eIdx === 0) top = Math.min(bottom - minSz, ly); // Top edge
-        else if (eIdx === 1) right = Math.max(left + minSz, lx); // Right edge
-        else if (eIdx === 2) bottom = Math.max(top + minSz, ly); // Bottom edge
-        else left = Math.min(right - minSz, lx); // Left edge
+        if (eIdx === 0) {
+          const clampedLy = Math.max(-hh + minDeltaAllow, Math.min(bottom - minSz, ly));
+          top = clampedLy;
+        } else if (eIdx === 1) {
+          const clampedLx = Math.min(hw + maxDeltaAllow, Math.max(left + minSz, lx));
+          right = clampedLx;
+        } else if (eIdx === 2) {
+          const clampedLy = Math.min(hh + maxDeltaAllow, Math.max(top + minSz, ly));
+          bottom = clampedLy;
+        } else {
+          const clampedLx = Math.max(-hw + minDeltaAllow, Math.min(right - minSz, lx));
+          left = clampedLx;
+        }
       }
 
       const newW = right - left;
@@ -1996,19 +3277,71 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
       const dcxLocal = (left + right) / 2;
       const dcyLocal = (top + bottom) / 2;
 
-      // Rotate local center shift back into image coordinates
       const fwdRad = (snap.rotationDeg * Math.PI) / 180;
       const fCos = Math.cos(fwdRad);
       const fSin = Math.sin(fwdRad);
       const worldShiftX = dcxLocal * fCos - dcyLocal * fSin;
       const worldShiftY = dcxLocal * fSin + dcyLocal * fCos;
 
-      handleUpdateRoom(snap.id, {
-        cx: snap.cx + worldShiftX,
-        cy: snap.cy + worldShiftY,
-        widthPx: newW,
-        heightPx: newH,
-      });
+      if (session.kind === 'resize-rect-edge' && session.sharedEdgeNeighbors?.length) {
+        const eIdx = session.handleIndex ?? 1;
+        const edgeDelta =
+          eIdx === 0 ? top - -hh : eIdx === 1 ? right - hw : eIdx === 2 ? bottom - hh : left - -hw;
+        const nbMap = new Map(session.sharedEdgeNeighbors.map((nb) => [nb.room.id, nb]));
+
+        setRooms((prev) =>
+          prev.map((r) => {
+            if (r.id === snap.id) {
+              return {
+                ...r,
+                cx: snap.cx + worldShiftX,
+                cy: snap.cy + worldShiftY,
+                widthPx: newW,
+                heightPx: newH,
+              };
+            }
+            const nb = nbMap.get(r.id);
+            if (!nb) return r;
+            const nSnap = nb.room;
+            const nw = nSnap.widthPx || 40;
+            const nh = nSnap.heightPx || 40;
+            let nextNW = nw;
+            let nextNH = nh;
+            let nDcx = 0;
+            let nDcy = 0;
+            if (nb.edge === 'left') {
+              nextNW = Math.max(minSz, nw - edgeDelta);
+              nDcx = edgeDelta / 2;
+            } else if (nb.edge === 'right') {
+              nextNW = Math.max(minSz, nw + edgeDelta);
+              nDcx = edgeDelta / 2;
+            } else if (nb.edge === 'top') {
+              nextNH = Math.max(minSz, nh - edgeDelta);
+              nDcy = edgeDelta / 2;
+            } else {
+              nextNH = Math.max(minSz, nh + edgeDelta);
+              nDcy = edgeDelta / 2;
+            }
+            const nRad = (nSnap.rotationDeg * Math.PI) / 180;
+            const nShiftX = nDcx * Math.cos(nRad) - nDcy * Math.sin(nRad);
+            const nShiftY = nDcx * Math.sin(nRad) + nDcy * Math.cos(nRad);
+            return {
+              ...r,
+              cx: nSnap.cx + nShiftX,
+              cy: nSnap.cy + nShiftY,
+              widthPx: nextNW,
+              heightPx: nextNH,
+            };
+          })
+        );
+      } else {
+        handleUpdateRoom(snap.id, {
+          cx: snap.cx + worldShiftX,
+          cy: snap.cy + worldShiftY,
+          widthPx: newW,
+          heightPx: newH,
+        });
+      }
       return;
     }
 
@@ -2036,6 +3369,54 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     dragSessionRef.current = null;
     if (!session) return;
 
+    if (session.kind === 'marquee-select' && marqueeBox && activeSheet) {
+      const minX = Math.min(marqueeBox.x1, marqueeBox.x2);
+      const maxX = Math.max(marqueeBox.x1, marqueeBox.x2);
+      const minY = Math.min(marqueeBox.y1, marqueeBox.y2);
+      const maxY = Math.max(marqueeBox.y1, marqueeBox.y2);
+      if (maxX - minX > 6 || maxY - minY > 6) {
+        const hitIds = rooms
+          .filter((r) => r.sheetId === activeSheet.id)
+          .filter((r) => {
+            const box = getWorldPolygonBoundingBox(roomToWorldPolygon(r, 12));
+            return !(box.maxX < minX || box.minX > maxX || box.maxY < minY || box.minY > maxY);
+          })
+          .map((r) => r.id);
+        if (hitIds.length > 0) {
+          setSelectedRoomIds((prev) => Array.from(new Set([...prev, ...hitIds])));
+        }
+      }
+      setMarqueeBox(null);
+    }
+
+    if (session.kind === 'extrude-rect-edge' && session.roomSnapshot && extrudeDragPreview) {
+      if (Math.abs(extrudeDragPreview.depthPx) >= 4 && extrudeDragPreview.side) {
+        applyRectExtrusionPx(
+          session.roomSnapshot,
+          extrudeDragPreview.side,
+          extrudeDragPreview.depthPx,
+          extrudeProfile,
+          extrudeSpanPct,
+          extrudeSelectedSections
+        );
+      }
+      setExtrudeDragPreview(null);
+    }
+
+    if (session.kind === 'extrude-poly-edge' && session.roomSnapshot && extrudeDragPreview) {
+      if (Math.abs(extrudeDragPreview.depthPx) >= 4 && extrudeDragPreview.polyEdgeIndex !== undefined) {
+        applyPolygonExtrusionPx(
+          session.roomSnapshot,
+          extrudeDragPreview.polyEdgeIndex,
+          extrudeDragPreview.depthPx,
+          polyExtrudeSectionCount,
+          polyExtrudeSplits,
+          polyExtrudeSelectedSections
+        );
+      }
+      setExtrudeDragPreview(null);
+    }
+
     if (session.kind === 'draw-rect' && rectDraft) {
       if (rectDraft.widthPx >= 10 && rectDraft.heightPx >= 10) {
         addMappedRoom({
@@ -2046,6 +3427,9 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
           heightPx: rectDraft.heightPx,
           rotationDeg: rectDraft.rotationDeg,
         });
+      } else if (session.pendingSelectRoomId) {
+        setSelectedRoomIds([session.pendingSelectRoomId]);
+        setHoveredRoomId(session.pendingSelectRoomId);
       }
       setRectDraft(null);
     }
@@ -2059,6 +3443,9 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
           radiusPx: circleDraft.radiusPx,
           rotationDeg: 0,
         });
+      } else if (session.pendingSelectRoomId) {
+        setSelectedRoomIds([session.pendingSelectRoomId]);
+        setHoveredRoomId(session.pendingSelectRoomId);
       }
       setCircleDraft(null);
     }
@@ -2131,7 +3518,7 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     if (room.sheetId !== activeSheet?.id) {
       setActiveSheetId(room.sheetId);
     }
-    setSelectedRoomId(room.id);
+    setSelectedRoomIds([room.id]);
     setHoveredRoomId(room.id);
     const targetSheet = sheets.find((s) => s.id === room.sheetId);
     if (!targetSheet) return;
@@ -2331,12 +3718,145 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     return computeRoomMetrics(selectedRoom, activeSheet.pixelsPerMeter);
   }, [selectedRoom, activeSheet]);
 
-  // SVG overlay shape renderer with move grip, rotation handle, corner & edge handles, polygon vertex handles & edge badges
+  const selectedRoomsSummary = useMemo(() => {
+    if (!activeSheet || selectedSameSheetRooms.length < 2) return null;
+    return selectedSameSheetRooms.reduce(
+      (acc, r) => {
+        const m = computeRoomMetrics(r, activeSheet.pixelsPerMeter);
+        return {
+          count: acc.count + 1,
+          areaSqm: acc.areaSqm + m.areaSqm,
+          areaSqft: acc.areaSqft + m.areaSqft,
+        };
+      },
+      { count: 0, areaSqm: 0, areaSqft: 0 }
+    );
+  }, [activeSheet, selectedSameSheetRooms]);
+
+  const measureStats = useMemo(() => {
+    if (!activeSheet || measurePoints.length === 0) return null;
+    const ppm = activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
+    const segments: {
+      p1: FloorPlanPoint;
+      p2: FloorPlanPoint;
+      midX: number;
+      midY: number;
+      lenPx: number;
+      lenM: number;
+      lenFt: number;
+    }[] = [];
+
+    for (let i = 0; i < measurePoints.length - 1; i++) {
+      const p1 = measurePoints[i];
+      const p2 = measurePoints[i + 1];
+      const lenPx = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const lenM = lenPx / ppm;
+      segments.push({
+        p1,
+        p2,
+        midX: (p1.x + p2.x) / 2,
+        midY: (p1.y + p2.y) / 2,
+        lenPx,
+        lenM,
+        lenFt: lenM * FEET_PER_METER,
+      });
+    }
+
+    if (measureClosed && measurePoints.length >= 3) {
+      const p1 = measurePoints[measurePoints.length - 1];
+      const p2 = measurePoints[0];
+      const lenPx = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const lenM = lenPx / ppm;
+      segments.push({
+        p1,
+        p2,
+        midX: (p1.x + p2.x) / 2,
+        midY: (p1.y + p2.y) / 2,
+        lenPx,
+        lenM,
+        lenFt: lenM * FEET_PER_METER,
+      });
+    }
+
+    const lastPlaced = measurePoints[measurePoints.length - 1];
+    const hasLive = !measureCompleted && activeTool === 'measure' && cursorImgPt !== null;
+    const liveSeg =
+      hasLive && cursorImgPt
+        ? (() => {
+            const dxPx = cursorImgPt.x - lastPlaced.x;
+            const dyPx = cursorImgPt.y - lastPlaced.y;
+            const lenPx = Math.hypot(dxPx, dyPx);
+            const lenM = lenPx / ppm;
+            return {
+              p1: lastPlaced,
+              p2: cursorImgPt,
+              midX: (lastPlaced.x + cursorImgPt.x) / 2,
+              midY: (lastPlaced.y + cursorImgPt.y) / 2,
+              lenPx,
+              lenM,
+              lenFt: lenM * FEET_PER_METER,
+              dxM: Math.abs(dxPx) / ppm,
+              dyM: Math.abs(dyPx) / ppm,
+            };
+          })()
+        : null;
+
+    const placedLenM = segments.reduce((sum, s) => sum + s.lenM, 0);
+    const totalLenM = placedLenM + (liveSeg ? liveSeg.lenM : 0);
+    const lastSegment = liveSeg
+      ? liveSeg
+      : segments.length > 0
+      ? {
+          ...segments[segments.length - 1],
+          dxM: Math.abs(segments[segments.length - 1].p2.x - segments[segments.length - 1].p1.x) / ppm,
+          dyM: Math.abs(segments[segments.length - 1].p2.y - segments[segments.length - 1].p1.y) / ppm,
+        }
+      : null;
+
+    let areaSqm = 0;
+    let centroid: FloorPlanPoint | null = null;
+    const polyPts =
+      measureClosed || measureCompleted || !hasLive
+        ? measurePoints
+        : cursorImgPt
+        ? [...measurePoints, cursorImgPt]
+        : measurePoints;
+    if (polyPts.length >= 3) {
+      let a2 = 0;
+      let sx = 0;
+      let sy = 0;
+      for (let i = 0; i < polyPts.length; i++) {
+        const a = polyPts[i];
+        const b = polyPts[(i + 1) % polyPts.length];
+        a2 += a.x * b.y - b.x * a.y;
+        sx += a.x;
+        sy += a.y;
+      }
+      areaSqm = Math.abs(a2) / 2 / (ppm * ppm);
+      centroid = { x: sx / polyPts.length, y: sy / polyPts.length };
+    }
+
+    return {
+      ppm,
+      isCalibrated: activeSheet.isCalibrated,
+      segments,
+      liveSeg,
+      totalLenM,
+      totalLenFt: totalLenM * FEET_PER_METER,
+      lastSegment,
+      areaSqm,
+      areaSqft: areaSqm * SQFT_PER_SQM,
+      centroid,
+    };
+  }, [activeSheet, measurePoints, measureClosed, measureCompleted, activeTool, cursorImgPt]);
+
+  // SVG overlay shape renderer with multi-selection highlight, subdivide grid preview, extrude handles, and resize/rotate handles
   const renderRoomShape = (room: FloorPlanRoom) => {
     if (!activeSheet) return null;
     const metrics = computeRoomMetrics(room, activeSheet.pixelsPerMeter);
     const isHovered = hoveredRoomId === room.id;
-    const isSelected = selectedRoomId === room.id;
+    const isSelected = selectedRoomIds.includes(room.id);
+    const isSingleSelected = isSelected && selectedRoomIds.length === 1;
     const someHovered = hoveredRoomId !== null;
     const dimOpacity = someHovered && !isHovered ? 0.32 : 1;
 
@@ -2346,7 +3866,7 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
     const rotStemLen = 28 / zoom;
     const topOffset = getRoomBoundingRadius(room);
     const polyEdges =
-      isSelected && room.shapeType === 'polygon' && room.points
+      isSingleSelected && room.shapeType === 'polygon' && room.points
         ? computePolygonEdges(room.points, activeSheet.pixelsPerMeter)
         : [];
 
@@ -2513,8 +4033,45 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
             />
           )}
 
+          {/* Multi-selection highlight ring */}
+          {isSelected && selectedRoomIds.length > 1 && room.shapeType === 'rect' && (
+            <rect
+              x={room.cx - (room.widthPx || 0) / 2 - 4 / zoom}
+              y={room.cy - (room.heightPx || 0) / 2 - 4 / zoom}
+              width={(room.widthPx || 0) + 8 / zoom}
+              height={(room.heightPx || 0) + 8 / zoom}
+              fill="none"
+              stroke="#fbbf24"
+              strokeWidth={2.2 / zoom}
+              strokeDasharray={`${5 / zoom} ${3 / zoom}`}
+              style={{ pointerEvents: 'none' }}
+            />
+          )}
+          {isSelected && selectedRoomIds.length > 1 && room.shapeType === 'circle' && (
+            <circle
+              cx={room.cx}
+              cy={room.cy}
+              r={(room.radiusPx || 0) + 4 / zoom}
+              fill="none"
+              stroke="#fbbf24"
+              strokeWidth={2.2 / zoom}
+              strokeDasharray={`${5 / zoom} ${3 / zoom}`}
+              style={{ pointerEvents: 'none' }}
+            />
+          )}
+          {isSelected && selectedRoomIds.length > 1 && room.shapeType === 'polygon' && room.points && (
+            <polygon
+              points={room.points.map((p) => `${p.x},${p.y}`).join(' ')}
+              fill="none"
+              stroke="#fbbf24"
+              strokeWidth={3 / zoom}
+              strokeDasharray={`${5 / zoom} ${3 / zoom}`}
+              style={{ pointerEvents: 'none' }}
+            />
+          )}
+
           {/* Selection Handles (Relocate grip, Rotation handle, Corner & Side Edge resize, Polygon Vertex handles) */}
-          {isSelected && (
+          {isSingleSelected && (
             <>
               {/* Rotation Handle above top center */}
               <line
@@ -2584,16 +4141,53 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                 </>
               )}
 
-              {/* Polygon Vertex Handles + Midpoint Split Handles + Edge Length Labels */}
-              {room.shapeType === 'polygon' && room.points && (
+              {/* Polygon Vertex Handles + Midpoint Split Handles + Clickable Edge Subdivide Badges */}
+              {room.shapeType === 'polygon' && room.points && (() => {
+                const pts = room.points;
+                const n = pts.length;
+                const activePolyEdgeIdx = n > 0 ? ((polyExtrudeEdgeIdx % n) + n) % n : 0;
+                let sArea = 0;
+                for (let i = 0; i < n; i++) {
+                  const p1 = pts[i];
+                  const p2 = pts[(i + 1) % n];
+                  sArea += p1.x * p2.y - p2.x * p1.y;
+                }
+                const areaSign = sArea >= 0 ? 1 : -1;
+
+                return (
                 <>
-                  {polyEdges.map((ed) => (
+                  {polyEdges.map((ed) => {
+                    const isActivePolyEdge = ed.index === activePolyEdgeIdx;
+                    const a = pts[ed.index];
+                    const b = pts[(ed.index + 1) % n];
+                    const ex = b.x - a.x;
+                    const ey = b.y - a.y;
+                    const eLen = Math.hypot(ex, ey) || 1;
+                    const nx = (ey / eLen) * areaSign;
+                    const ny = (-ex / eLen) * areaSign;
+                    // On active edge with splits, tuck vertex-split handle slightly inward so it never overlaps cyan slider dots
+                    const vSplitX = isActivePolyEdge && polyExtrudeSectionCount > 1 ? ed.midX - nx * (12 / zoom) : ed.midX;
+                    const vSplitY = isActivePolyEdge && polyExtrudeSectionCount > 1 ? ed.midY - ny * (12 / zoom) : ed.midY;
+
+                    return (
                     <g key={`pe_${ed.index}`}>
-                      {/* Midpoint click to split edge */}
+                      {isActivePolyEdge && polyExtrudeSectionCount > 1 && (
+                        <line
+                          x1={ed.midX}
+                          y1={ed.midY}
+                          x2={vSplitX}
+                          y2={vSplitY}
+                          stroke="#38bdf8"
+                          strokeWidth={1 / zoom}
+                          strokeDasharray={`${2.5 / zoom} ${2 / zoom}`}
+                          style={{ pointerEvents: 'none' }}
+                        />
+                      )}
+                      {/* Midpoint click to split edge (insert vertex) */}
                       <circle
-                        cx={ed.midX}
-                        cy={ed.midY}
-                        r={handleRadius * 0.85}
+                        cx={vSplitX}
+                        cy={vSplitY}
+                        r={handleRadius * 0.8}
                         fill="#0f172a"
                         stroke="#38bdf8"
                         strokeWidth={1.3 / zoom}
@@ -2603,36 +4197,42 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                           splitPolygonEdge(room, ed.index);
                         }}
                       />
-                      {/* Edge number badge E1..En */}
+                      {/* Clickable Edge number badge E1..En to select edge for subdivision */}
                       <g
                         transform={`translate(${ed.midX}, ${ed.midY - 12 / zoom}) rotate(${
                           -room.rotationDeg - activeSheet.canvasRotationDeg
                         })`}
-                        style={{ pointerEvents: 'none' }}
+                        style={{ cursor: 'pointer', pointerEvents: 'auto' }}
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          selectPolySubdivisionEdge(ed.index, room);
+                        }}
                       >
                         <rect
-                          x={-29 / zoom}
+                          x={-30 / zoom}
                           y={-8 / zoom}
-                          width={58 / zoom}
+                          width={60 / zoom}
                           height={15 / zoom}
                           rx={3 / zoom}
-                          fill="rgba(15, 23, 42, 0.92)"
-                          stroke="#38bdf8"
-                          strokeWidth={0.9 / zoom}
+                          fill={isActivePolyEdge ? 'rgba(8, 51, 68, 0.96)' : 'rgba(15, 23, 42, 0.92)'}
+                          stroke={isActivePolyEdge ? '#22d3ee' : '#38bdf8'}
+                          strokeWidth={(isActivePolyEdge ? 1.5 : 0.9) / zoom}
                         />
                         <text
                           x={0}
                           y={2.5 / zoom}
                           textAnchor="middle"
-                          fill="#bae6fd"
+                          fill={isActivePolyEdge ? '#67e8f9' : '#bae6fd'}
                           fontSize={8.5 / zoom}
                           fontFamily="JetBrains Mono, monospace"
+                          fontWeight={isActivePolyEdge ? '700' : '500'}
                         >
                           E{ed.index + 1}:{ed.lengthM.toFixed(2)}m
                         </text>
                       </g>
                     </g>
-                  ))}
+                    );
+                  })}
 
                   {/* Draggable Corner Vertices */}
                   {room.points.map((pt, vIdx) => (
@@ -2654,21 +4254,1209 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                     />
                   ))}
                 </>
-              )}
+                );
+              })()}
 
-              {/* Resize Handle for Circle rim */}
-              {room.shapeType === 'circle' && (
-                <circle
-                  cx={room.cx + (room.radiusPx || 0)}
-                  cy={room.cy}
-                  r={handleRadius}
-                  fill="#ffffff"
-                  stroke={room.color}
-                  strokeWidth={1.6 / zoom}
-                  style={{ cursor: 'ew-resize' }}
-                  onMouseDown={(e) => handleShapeMouseDown(e, room, 'resize-circle')}
-                />
-              )}
+              {/* Resize Handle + Circle Radial/Ring Subdivision Handles & Quick-Split Bar */}
+              {room.shapeType === 'circle' && (() => {
+                const R = Math.max(8, room.radiusPx || 40);
+                const showCircleSub =
+                  rectToolPanel === 'subdivide' || Boolean(room.circleSubdivision);
+                const gapPx =
+                  rectToolPanel === 'subdivide'
+                    ? Math.max(
+                        0,
+                        (parseFloat(subdivideGapInput) || 0) *
+                          (dimUnit === 'ft' ? 0.3048 : 1) *
+                          activeSheet.pixelsPerMeter
+                      )
+                    : 0;
+                const normAngles =
+                  circleSubSectors > 1
+                    ? normalizeAngleSplitsDeg(circleAngleSplitsDeg, circleSubSectors)
+                    : [];
+                const normRings =
+                  circleSubRings > 1
+                    ? normalizeSplits(circleRingSplits, circleSubRings, 0.14)
+                    : [];
+                const wedges = showCircleSub
+                  ? computeSubdividedCircleWedges(
+                      room,
+                      circleSubSectors,
+                      circleSubRings,
+                      circleAngleSplitsDeg,
+                      circleRingSplits,
+                      gapPx
+                    )
+                  : [];
+                const u = 1 / zoom;
+                const barRot = -room.rotationDeg - activeSheet.canvasRotationDeg;
+                const canSplitCircle = circleSubSectors * circleSubRings > 1;
+
+                return (
+                  <g>
+                    <circle
+                      cx={room.cx + R}
+                      cy={room.cy}
+                      r={handleRadius}
+                      fill="#ffffff"
+                      stroke={room.color}
+                      strokeWidth={1.6 / zoom}
+                      style={{ cursor: 'ew-resize' }}
+                      onMouseDown={(e) => handleShapeMouseDown(e, room, 'resize-circle')}
+                    />
+
+                    {showCircleSub && (
+                      <g>
+                        {wedges.map((w, wIdx) => (
+                          <g key={`cw_${wIdx}`} style={{ pointerEvents: 'none' }}>
+                            <polygon
+                              points={w.points.map((p) => `${p.x},${p.y}`).join(' ')}
+                              fill={rectToolPanel === 'subdivide' ? 'rgba(6, 182, 212, 0.14)' : 'rgba(6, 182, 212, 0.06)'}
+                              stroke="#22d3ee"
+                              strokeWidth={1.3 / zoom}
+                              strokeDasharray={`${5 / zoom} ${3 / zoom}`}
+                            />
+                            {R * zoom > 46 && wedges.length <= 16 && (
+                              <text
+                                x={w.cx}
+                                y={w.cy + 3 / zoom}
+                                textAnchor="middle"
+                                fill="#cffafe"
+                                fontSize={8.5 / zoom}
+                                fontFamily="JetBrains Mono, monospace"
+                                transform={`rotate(${barRot}, ${w.cx}, ${w.cy})`}
+                              >
+                                S{wIdx + 1}
+                              </text>
+                            )}
+                          </g>
+                        ))}
+
+                        {/* Draggable Concentric Ring Handles along -45° */}
+                        {normRings.map((rf, rIdx) => {
+                          const rr = rf * R;
+                          const hx = room.cx + Math.cos(-Math.PI / 4) * rr;
+                          const hy = room.cy + Math.sin(-Math.PI / 4) * rr;
+                          return (
+                            <g key={`c_ring_${rIdx}`}>
+                              <circle
+                                cx={room.cx}
+                                cy={room.cy}
+                                r={rr}
+                                fill="none"
+                                stroke="#22d3ee"
+                                strokeWidth={1.8 / zoom}
+                                style={{ pointerEvents: 'none' }}
+                              />
+                              <circle
+                                cx={hx}
+                                cy={hy}
+                                r={5.5 / zoom}
+                                fill="#0f172a"
+                                stroke="#22d3ee"
+                                strokeWidth={1.7 / zoom}
+                                style={{ cursor: 'nesw-resize' }}
+                                onMouseDown={(e) =>
+                                  handleShapeMouseDown(e, room, 'slide-circle-ring', rIdx)
+                                }
+                              />
+                            </g>
+                          );
+                        })}
+
+                        {/* Draggable Radial Ray Angle Handles */}
+                        {normAngles.map((deg, aIdx) => {
+                          const rad = (deg * Math.PI) / 180;
+                          const x2 = room.cx + Math.cos(rad) * R;
+                          const y2 = room.cy + Math.sin(rad) * R;
+                          const hx = room.cx + Math.cos(rad) * (R * 0.78);
+                          const hy = room.cy + Math.sin(rad) * (R * 0.78);
+                          return (
+                            <g
+                              key={`c_ang_${aIdx}`}
+                              style={{ cursor: 'grab' }}
+                              onMouseDown={(e) =>
+                                handleShapeMouseDown(e, room, 'slide-circle-angle', aIdx)
+                              }
+                            >
+                              <line
+                                x1={room.cx}
+                                y1={room.cy}
+                                x2={x2}
+                                y2={y2}
+                                stroke="transparent"
+                                strokeWidth={12 / zoom}
+                              />
+                              <line
+                                x1={room.cx}
+                                y1={room.cy}
+                                x2={x2}
+                                y2={y2}
+                                stroke="#22d3ee"
+                                strokeWidth={2 / zoom}
+                              />
+                              <circle
+                                cx={hx}
+                                cy={hy}
+                                r={5.5 / zoom}
+                                fill="#0f172a"
+                                stroke="#22d3ee"
+                                strokeWidth={1.7 / zoom}
+                              />
+                              <circle
+                                cx={hx}
+                                cy={hy}
+                                r={2 / zoom}
+                                fill="#67e8f9"
+                                style={{ pointerEvents: 'none' }}
+                              />
+                            </g>
+                          );
+                        })}
+
+                        {/* On-Shape Floating Circle Subdivision Stepper */}
+                        <g transform={`translate(${room.cx}, ${room.cy + R + 24 * u}) rotate(${barRot})`}>
+                          <rect
+                            x={-110 * u}
+                            y={-11 * u}
+                            width={220 * u}
+                            height={22 * u}
+                            rx={5 * u}
+                            fill="rgba(15, 23, 42, 0.94)"
+                            stroke="#22d3ee"
+                            strokeWidth={1.1 * u}
+                            onMouseDown={(e) => e.stopPropagation()}
+                          />
+                          <text x={-100 * u} y={3.5 * u} fill="#94a3b8" fontSize={8.5 * u} fontFamily="JetBrains Mono, monospace" style={{ pointerEvents: 'none' }}>Sec</text>
+                          <g style={{ cursor: 'pointer' }} onMouseDown={(e) => { e.stopPropagation(); updateCircleSectors(circleSubSectors - 1, room); }}>
+                            <rect x={-78 * u} y={-7.5 * u} width={14 * u} height={15 * u} rx={3 * u} fill="#1e293b" stroke="#475569" strokeWidth={0.8 * u} />
+                            <text x={-71 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">-</text>
+                          </g>
+                          <text x={-55 * u} y={3.5 * u} textAnchor="middle" fill="#67e8f9" fontSize={9.5 * u} fontWeight="700" fontFamily="JetBrains Mono, monospace" style={{ pointerEvents: 'none' }}>{circleSubSectors}</text>
+                          <g style={{ cursor: 'pointer' }} onMouseDown={(e) => { e.stopPropagation(); updateCircleSectors(circleSubSectors + 1, room); }}>
+                            <rect x={-46 * u} y={-7.5 * u} width={14 * u} height={15 * u} rx={3 * u} fill="#1e293b" stroke="#475569" strokeWidth={0.8 * u} />
+                            <text x={-39 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">+</text>
+                          </g>
+                          <text x={-24 * u} y={3.5 * u} fill="#94a3b8" fontSize={8.5 * u} fontFamily="JetBrains Mono, monospace" style={{ pointerEvents: 'none' }}>Rng</text>
+                          <g style={{ cursor: 'pointer' }} onMouseDown={(e) => { e.stopPropagation(); updateCircleRings(circleSubRings - 1, room); }}>
+                            <rect x={-2 * u} y={-7.5 * u} width={14 * u} height={15 * u} rx={3 * u} fill="#1e293b" stroke="#475569" strokeWidth={0.8 * u} />
+                            <text x={5 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">-</text>
+                          </g>
+                          <text x={20 * u} y={3.5 * u} textAnchor="middle" fill="#67e8f9" fontSize={9.5 * u} fontWeight="700" fontFamily="JetBrains Mono, monospace" style={{ pointerEvents: 'none' }}>{circleSubRings}</text>
+                          <g style={{ cursor: 'pointer' }} onMouseDown={(e) => { e.stopPropagation(); updateCircleRings(circleSubRings + 1, room); }}>
+                            <rect x={28 * u} y={-7.5 * u} width={14 * u} height={15 * u} rx={3 * u} fill="#1e293b" stroke="#475569" strokeWidth={0.8 * u} />
+                            <text x={35 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">+</text>
+                          </g>
+                          <g
+                            style={{ cursor: canSplitCircle ? 'pointer' : 'not-allowed', opacity: canSplitCircle ? 1 : 0.45 }}
+                            onMouseDown={(e) => {
+                              e.stopPropagation();
+                              if (canSplitCircle) handleSubdivideSelectedShape();
+                            }}
+                          >
+                            <rect x={48 * u} y={-7.5 * u} width={54 * u} height={15 * u} rx={3 * u} fill="#0891b2" stroke="#22d3ee" strokeWidth={0.8 * u} />
+                            <text x={75 * u} y={3 * u} textAnchor="middle" fill="#ffffff" fontSize={8.5 * u} fontWeight="700" fontFamily="Plus Jakarta Sans, sans-serif">
+                              Split ({circleSubSectors * circleSubRings})
+                            </text>
+                          </g>
+                        </g>
+                      </g>
+                    )}
+                  </g>
+                );
+              })()}
+
+              {/* Always-Visible Live Subdivide Grid, Manual Sliding Handles & Inline Canvas Controls on Selected Rectangle */}
+              {room.shapeType === 'rect' &&
+                (() => {
+                  const totalW = room.widthPx || 40;
+                  const totalH = room.heightPx || 40;
+                  const gapPx =
+                    rectToolPanel === 'subdivide'
+                      ? Math.max(
+                          0,
+                          (parseFloat(subdivideGapInput) || 0) *
+                            (dimUnit === 'ft' ? 0.3048 : 1) *
+                            activeSheet.pixelsPerMeter
+                        )
+                      : 0;
+                  const cells = computeSubdividedRectsWithSplits(
+                    room,
+                    subdivideColSplits,
+                    subdivideRowSplits,
+                    subdivideCols,
+                    subdivideRows,
+                    gapPx
+                  );
+                  const normCols = normalizeSplits(subdivideColSplits, subdivideCols);
+                  const normRows = normalizeSplits(subdivideRowSplits, subdivideRows);
+                  const rad = (-room.rotationDeg * Math.PI) / 180;
+                  const isSectionExtrude = rectToolPanel === 'extrude' && extrudeProfile === 'section';
+                  const isSubdividePanel = rectToolPanel === 'subdivide';
+                  const selectedSet = new Set(extrudeSelectedSections);
+                  const barY =
+                    room.cy + totalH / 2 + (rectToolPanel === 'extrude' ? 46 : 26) / zoom;
+                  const barRot = -room.rotationDeg - activeSheet.canvasRotationDeg;
+                  const canSplitNow = subdivideCols * subdivideRows > 1;
+                  const u = 1 / zoom;
+
+                  return (
+                    <g>
+                      {cells.map((cell, cIdx) => {
+                        const localCx = cell.cx - room.cx;
+                        const localCy = cell.cy - room.cy;
+                        const lx = localCx * Math.cos(rad) - localCy * Math.sin(rad);
+                        const ly = localCx * Math.sin(rad) + localCy * Math.cos(rad);
+                        const touchesSide =
+                          isSectionExtrude &&
+                          ((extrudeSide === 'top' && cell.row === 0 && selectedSet.has(cell.col)) ||
+                            (extrudeSide === 'bottom' &&
+                              cell.row === subdivideRows - 1 &&
+                              selectedSet.has(cell.col)) ||
+                            (extrudeSide === 'left' && cell.col === 0 && selectedSet.has(cell.row)) ||
+                            (extrudeSide === 'right' &&
+                              cell.col === subdivideCols - 1 &&
+                              selectedSet.has(cell.row)));
+
+                        return (
+                          <g
+                            key={`sub_prev_${cIdx}`}
+                            style={{
+                              cursor: isSectionExtrude ? 'pointer' : 'default',
+                              pointerEvents: isSectionExtrude ? 'auto' : 'none',
+                            }}
+                            onMouseDown={(e) => {
+                              if (!isSectionExtrude) return;
+                              e.stopPropagation();
+                              handleSelectGridCellForExtrude(cell.row, cell.col, e.shiftKey);
+                            }}
+                          >
+                            <rect
+                              x={room.cx + lx - cell.widthPx / 2}
+                              y={room.cy + ly - cell.heightPx / 2}
+                              width={cell.widthPx}
+                              height={cell.heightPx}
+                              fill={
+                                touchesSide
+                                  ? 'rgba(245, 158, 11, 0.28)'
+                                  : isSubdividePanel
+                                  ? 'rgba(6, 182, 212, 0.14)'
+                                  : 'rgba(6, 182, 212, 0.05)'
+                              }
+                              stroke={touchesSide ? '#fbbf24' : '#22d3ee'}
+                              strokeWidth={(touchesSide ? 2.1 : 1.2) / zoom}
+                              strokeDasharray={`${5 / zoom} ${3 / zoom}`}
+                            />
+                            {cell.widthPx * zoom > 44 && cell.heightPx * zoom > 28 && (isSubdividePanel || isSectionExtrude) && (
+                              <text
+                                x={room.cx + lx}
+                                y={room.cy + ly + 3 / zoom}
+                                textAnchor="middle"
+                                fill={touchesSide ? '#fef3c7' : '#cffafe'}
+                                fontSize={8.5 / zoom}
+                                fontFamily="JetBrains Mono, monospace"
+                                style={{ pointerEvents: 'none' }}
+                              >
+                                {(cell.widthPx / activeSheet.pixelsPerMeter).toFixed(1)}×
+                                {(cell.heightPx / activeSheet.pixelsPerMeter).toFixed(1)}m
+                              </text>
+                            )}
+                          </g>
+                        );
+                      })}
+
+                      {/* Manually Slidable Vertical Subdivide Dividers */}
+                      {normCols.map((frac, sIdx) => {
+                        const xPos = room.cx - totalW / 2 + frac * totalW;
+                        const yTop = room.cy - totalH / 2;
+                        const yBot = room.cy + totalH / 2;
+                        return (
+                          <g
+                            key={`slide_c_${sIdx}`}
+                            style={{ cursor: 'ew-resize' }}
+                            onMouseDown={(e) =>
+                              handleShapeMouseDown(e, room, 'slide-subdivide-col', sIdx)
+                            }
+                          >
+                            <line
+                              x1={xPos}
+                              y1={yTop}
+                              x2={xPos}
+                              y2={yBot}
+                              stroke="transparent"
+                              strokeWidth={12 / zoom}
+                            />
+                            <line
+                              x1={xPos}
+                              y1={yTop}
+                              x2={xPos}
+                              y2={yBot}
+                              stroke="#22d3ee"
+                              strokeWidth={2 / zoom}
+                            />
+                            <rect
+                              x={xPos - 5 / zoom}
+                              y={room.cy - 11 / zoom}
+                              width={10 / zoom}
+                              height={22 / zoom}
+                              rx={4 / zoom}
+                              fill="#0f172a"
+                              stroke="#22d3ee"
+                              strokeWidth={1.6 / zoom}
+                            />
+                            <line
+                              x1={xPos - 1.5 / zoom}
+                              y1={room.cy - 5 / zoom}
+                              x2={xPos - 1.5 / zoom}
+                              y2={room.cy + 5 / zoom}
+                              stroke="#67e8f9"
+                              strokeWidth={1 / zoom}
+                            />
+                            <line
+                              x1={xPos + 1.5 / zoom}
+                              y1={room.cy - 5 / zoom}
+                              x2={xPos + 1.5 / zoom}
+                              y2={room.cy + 5 / zoom}
+                              stroke="#67e8f9"
+                              strokeWidth={1 / zoom}
+                            />
+                          </g>
+                        );
+                      })}
+
+                      {/* Manually Slidable Horizontal Subdivide Dividers */}
+                      {normRows.map((frac, sIdx) => {
+                        const yPos = room.cy - totalH / 2 + frac * totalH;
+                        const xLeft = room.cx - totalW / 2;
+                        const xRight = room.cx + totalW / 2;
+                        return (
+                          <g
+                            key={`slide_r_${sIdx}`}
+                            style={{ cursor: 'ns-resize' }}
+                            onMouseDown={(e) =>
+                              handleShapeMouseDown(e, room, 'slide-subdivide-row', sIdx)
+                            }
+                          >
+                            <line
+                              x1={xLeft}
+                              y1={yPos}
+                              x2={xRight}
+                              y2={yPos}
+                              stroke="transparent"
+                              strokeWidth={12 / zoom}
+                            />
+                            <line
+                              x1={xLeft}
+                              y1={yPos}
+                              x2={xRight}
+                              y2={yPos}
+                              stroke="#22d3ee"
+                              strokeWidth={2 / zoom}
+                            />
+                            <rect
+                              x={room.cx - 11 / zoom}
+                              y={yPos - 5 / zoom}
+                              width={22 / zoom}
+                              height={10 / zoom}
+                              rx={4 / zoom}
+                              fill="#0f172a"
+                              stroke="#22d3ee"
+                              strokeWidth={1.6 / zoom}
+                            />
+                            <line
+                              x1={room.cx - 5 / zoom}
+                              y1={yPos - 1.5 / zoom}
+                              x2={room.cx + 5 / zoom}
+                              y2={yPos - 1.5 / zoom}
+                              stroke="#67e8f9"
+                              strokeWidth={1 / zoom}
+                            />
+                            <line
+                              x1={room.cx - 5 / zoom}
+                              y1={yPos + 1.5 / zoom}
+                              x2={room.cx + 5 / zoom}
+                              y2={yPos + 1.5 / zoom}
+                              stroke="#67e8f9"
+                              strokeWidth={1 / zoom}
+                            />
+                          </g>
+                        );
+                      })}
+
+                      {/* On-Shape Floating Subdivision Stepper & Quick-Split Bar */}
+                      <g transform={`translate(${room.cx}, ${barY}) rotate(${barRot})`}>
+                        <rect
+                          x={-114 * u}
+                          y={-11 * u}
+                          width={228 * u}
+                          height={22 * u}
+                          rx={5 * u}
+                          fill="rgba(15, 23, 42, 0.94)"
+                          stroke="#22d3ee"
+                          strokeWidth={1.1 * u}
+                          onMouseDown={(e) => e.stopPropagation()}
+                        />
+                        {/* Columns - / + */}
+                        <text
+                          x={-104 * u}
+                          y={3.5 * u}
+                          fill="#94a3b8"
+                          fontSize={9 * u}
+                          fontFamily="JetBrains Mono, monospace"
+                          style={{ pointerEvents: 'none' }}
+                        >
+                          C
+                        </text>
+                        <g
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            updateSubdivideCols(subdivideCols - 1, room);
+                          }}
+                        >
+                          <rect
+                            x={-94 * u}
+                            y={-7.5 * u}
+                            width={14 * u}
+                            height={15 * u}
+                            rx={3 * u}
+                            fill="#1e293b"
+                            stroke="#475569"
+                            strokeWidth={0.8 * u}
+                          />
+                          <text x={-87 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">-</text>
+                        </g>
+                        <text
+                          x={-71 * u}
+                          y={3.5 * u}
+                          textAnchor="middle"
+                          fill="#67e8f9"
+                          fontSize={9.5 * u}
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, monospace"
+                          style={{ pointerEvents: 'none' }}
+                        >
+                          {subdivideCols}
+                        </text>
+                        <g
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            updateSubdivideCols(subdivideCols + 1, room);
+                          }}
+                        >
+                          <rect
+                            x={-62 * u}
+                            y={-7.5 * u}
+                            width={14 * u}
+                            height={15 * u}
+                            rx={3 * u}
+                            fill="#1e293b"
+                            stroke="#475569"
+                            strokeWidth={0.8 * u}
+                          />
+                          <text x={-55 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">+</text>
+                        </g>
+
+                        {/* Rows - / + */}
+                        <text
+                          x={-40 * u}
+                          y={3.5 * u}
+                          fill="#94a3b8"
+                          fontSize={9 * u}
+                          fontFamily="JetBrains Mono, monospace"
+                          style={{ pointerEvents: 'none' }}
+                        >
+                          R
+                        </text>
+                        <g
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            updateSubdivideRows(subdivideRows - 1, room);
+                          }}
+                        >
+                          <rect
+                            x={-30 * u}
+                            y={-7.5 * u}
+                            width={14 * u}
+                            height={15 * u}
+                            rx={3 * u}
+                            fill="#1e293b"
+                            stroke="#475569"
+                            strokeWidth={0.8 * u}
+                          />
+                          <text x={-23 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">-</text>
+                        </g>
+                        <text
+                          x={-7 * u}
+                          y={3.5 * u}
+                          textAnchor="middle"
+                          fill="#67e8f9"
+                          fontSize={9.5 * u}
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, monospace"
+                          style={{ pointerEvents: 'none' }}
+                        >
+                          {subdivideRows}
+                        </text>
+                        <g
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            updateSubdivideRows(subdivideRows + 1, room);
+                          }}
+                        >
+                          <rect
+                            x={2 * u}
+                            y={-7.5 * u}
+                            width={14 * u}
+                            height={15 * u}
+                            rx={3 * u}
+                            fill="#1e293b"
+                            stroke="#475569"
+                            strokeWidth={0.8 * u}
+                          />
+                          <text x={9 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">+</text>
+                        </g>
+
+                        {/* Split action button */}
+                        <g
+                          style={{ cursor: canSplitNow ? 'pointer' : 'not-allowed', opacity: canSplitNow ? 1 : 0.45 }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            if (canSplitNow) {
+                              handleSubdivideRect(subdivideCols, subdivideRows);
+                            }
+                          }}
+                        >
+                          <rect
+                            x={22 * u}
+                            y={-7.5 * u}
+                            width={46 * u}
+                            height={15 * u}
+                            rx={3 * u}
+                            fill="#0891b2"
+                            stroke="#22d3ee"
+                            strokeWidth={0.8 * u}
+                          />
+                          <text
+                            x={45 * u}
+                            y={3 * u}
+                            textAnchor="middle"
+                            fill="#ffffff"
+                            fontSize={8.5 * u}
+                            fontWeight="700"
+                            fontFamily="Plus Jakarta Sans, sans-serif"
+                          >
+                            Split ({subdivideCols * subdivideRows})
+                          </text>
+                        </g>
+
+                        {/* Quick Extrude toggle */}
+                        <g
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            setRectToolPanel((p) => (p === 'extrude' ? 'none' : 'extrude'));
+                          }}
+                        >
+                          <rect
+                            x={73 * u}
+                            y={-7.5 * u}
+                            width={35 * u}
+                            height={15 * u}
+                            rx={3 * u}
+                            fill={rectToolPanel === 'extrude' ? '#d97706' : '#1e293b'}
+                            stroke="#f59e0b"
+                            strokeWidth={0.8 * u}
+                          />
+                          <text
+                            x={90.5 * u}
+                            y={3 * u}
+                            textAnchor="middle"
+                            fill={rectToolPanel === 'extrude' ? '#ffffff' : '#fcd34d'}
+                            fontSize={8.5 * u}
+                            fontWeight="700"
+                            fontFamily="Plus Jakarta Sans, sans-serif"
+                          >
+                            Ext
+                          </text>
+                        </g>
+                      </g>
+                    </g>
+                  );
+                })()}
+
+              {/* Interactive Canvas Extrude Arrow Handles on Rectangle (Per-Section when in Subdivided Section mode, or 4 Faces) */}
+              {room.shapeType === 'rect' && rectToolPanel === 'extrude' && (() => {
+                const w = room.widthPx || 40;
+                const h = room.heightPx || 40;
+                const hw = w / 2;
+                const hh = h / 2;
+                const offset = 20 / zoom;
+                const arrowSz = 8 / zoom;
+
+                if (extrudeProfile === 'section' && (subdivideCols > 1 || subdivideRows > 1)) {
+                  const uBounds = buildSplitBounds(subdivideColSplits, subdivideCols);
+                  const vBounds = buildSplitBounds(subdivideRowSplits, subdivideRows);
+                  const selectedSet = new Set(extrudeSelectedSections);
+                  const handles: {
+                    side: RectSide;
+                    secIdx: number;
+                    x: number;
+                    y: number;
+                    rot: number;
+                    cur: string;
+                    segX1: number;
+                    segY1: number;
+                    segX2: number;
+                    segY2: number;
+                  }[] = [];
+
+                  for (let c = 0; c < subdivideCols; c++) {
+                    const x1 = room.cx - hw + uBounds[c] * w;
+                    const x2 = room.cx - hw + uBounds[c + 1] * w;
+                    const mx = (x1 + x2) / 2;
+                    handles.push({
+                      side: 'top',
+                      secIdx: c,
+                      x: mx,
+                      y: room.cy - hh - offset,
+                      rot: -90,
+                      cur: 'ns-resize',
+                      segX1: x1 + 2 / zoom,
+                      segY1: room.cy - hh,
+                      segX2: x2 - 2 / zoom,
+                      segY2: room.cy - hh,
+                    });
+                    handles.push({
+                      side: 'bottom',
+                      secIdx: c,
+                      x: mx,
+                      y: room.cy + hh + offset,
+                      rot: 90,
+                      cur: 'ns-resize',
+                      segX1: x1 + 2 / zoom,
+                      segY1: room.cy + hh,
+                      segX2: x2 - 2 / zoom,
+                      segY2: room.cy + hh,
+                    });
+                  }
+                  for (let r = 0; r < subdivideRows; r++) {
+                    const y1 = room.cy - hh + vBounds[r] * h;
+                    const y2 = room.cy - hh + vBounds[r + 1] * h;
+                    const my = (y1 + y2) / 2;
+                    handles.push({
+                      side: 'right',
+                      secIdx: r,
+                      x: room.cx + hw + offset,
+                      y: my,
+                      rot: 0,
+                      cur: 'ew-resize',
+                      segX1: room.cx + hw,
+                      segY1: y1 + 2 / zoom,
+                      segX2: room.cx + hw,
+                      segY2: y2 - 2 / zoom,
+                    });
+                    handles.push({
+                      side: 'left',
+                      secIdx: r,
+                      x: room.cx - hw - offset,
+                      y: my,
+                      rot: 180,
+                      cur: 'ew-resize',
+                      segX1: room.cx - hw,
+                      segY1: y1 + 2 / zoom,
+                      segX2: room.cx - hw,
+                      segY2: y2 - 2 / zoom,
+                    });
+                  }
+
+                  return (
+                    <g>
+                      {handles.map((sh) => {
+                        const isActiveSec = extrudeSide === sh.side && selectedSet.has(sh.secIdx);
+                        return (
+                          <g key={`ext_sec_${sh.side}_${sh.secIdx}`}>
+                            <line
+                              x1={sh.segX1}
+                              y1={sh.segY1}
+                              x2={sh.segX2}
+                              y2={sh.segY2}
+                              stroke={isActiveSec ? '#fbbf24' : '#38bdf8'}
+                              strokeWidth={(isActiveSec ? 4.2 : 2) / zoom}
+                              strokeLinecap="round"
+                            />
+                            <g
+                              transform={`translate(${sh.x}, ${sh.y}) rotate(${sh.rot})`}
+                              style={{ cursor: sh.cur }}
+                              onMouseDown={(e) =>
+                                handleShapeMouseDown(e, room, 'extrude-rect-edge', sh.secIdx, sh.side)
+                              }
+                            >
+                              <circle
+                                cx={0}
+                                cy={0}
+                                r={arrowSz * 1.05}
+                                fill={isActiveSec ? '#f59e0b' : '#0f172a'}
+                                stroke={isActiveSec ? '#fef3c7' : '#fbbf24'}
+                                strokeWidth={1.6 / zoom}
+                              />
+                              <polygon
+                                points={`${arrowSz * 0.55},0 ${-arrowSz * 0.42},${-arrowSz * 0.44} ${-arrowSz * 0.42},${arrowSz * 0.44}`}
+                                fill={isActiveSec ? '#0f172a' : '#fbbf24'}
+                              />
+                            </g>
+                          </g>
+                        );
+                      })}
+                    </g>
+                  );
+                }
+
+                const sideHandles: { side: RectSide; x: number; y: number; rot: number; cur: string }[] = [
+                  { side: 'top', x: room.cx, y: room.cy - hh - offset, rot: -90, cur: 'ns-resize' },
+                  { side: 'right', x: room.cx + hw + offset, y: room.cy, rot: 0, cur: 'ew-resize' },
+                  { side: 'bottom', x: room.cx, y: room.cy + hh + offset, rot: 90, cur: 'ns-resize' },
+                  { side: 'left', x: room.cx - hw - offset, y: room.cy, rot: 180, cur: 'ew-resize' },
+                ];
+                return (
+                  <g>
+                    {sideHandles.map((sh) => {
+                      const isActiveSide = extrudeSide === sh.side;
+                      return (
+                        <g
+                          key={`ext_h_${sh.side}`}
+                          transform={`translate(${sh.x}, ${sh.y}) rotate(${sh.rot})`}
+                          style={{ cursor: sh.cur }}
+                          onMouseDown={(e) =>
+                            handleShapeMouseDown(e, room, 'extrude-rect-edge', undefined, sh.side)
+                          }
+                        >
+                          <circle
+                            cx={0}
+                            cy={0}
+                            r={arrowSz * 1.15}
+                            fill={isActiveSide ? '#f59e0b' : '#0f172a'}
+                            stroke="#fbbf24"
+                            strokeWidth={1.6 / zoom}
+                          />
+                          <polygon
+                            points={`${arrowSz * 0.6},0 ${-arrowSz * 0.45},${-arrowSz * 0.48} ${-arrowSz * 0.45},${arrowSz * 0.48}`}
+                            fill={isActiveSide ? '#0f172a' : '#fbbf24'}
+                          />
+                        </g>
+                      );
+                    })}
+                  </g>
+                );
+              })()}
+
+              {/* Polygon Grid Subdivision Overlay + Edge Section Split Handles + Extrude Arrows + Inline Bar */}
+              {room.shapeType === 'polygon' &&
+                room.points &&
+                room.points.length >= 3 &&
+                (() => {
+                  const pts = room.points;
+                  const n = pts.length;
+                  const activeIdx = ((polyExtrudeEdgeIdx % n) + n) % n;
+                  let sArea = 0;
+                  let polyMaxY = -Infinity;
+                  for (let i = 0; i < n; i++) {
+                    const p1 = pts[i];
+                    const p2 = pts[(i + 1) % n];
+                    sArea += p1.x * p2.y - p2.x * p1.y;
+                    if (p1.y > polyMaxY) polyMaxY = p1.y;
+                  }
+                  const areaSign = sArea >= 0 ? 1 : -1;
+                  const bounds = buildSplitBounds(polyExtrudeSplits, polyExtrudeSectionCount);
+                  const normPolySplits = normalizeSplits(polyExtrudeSplits, polyExtrudeSectionCount);
+                  const selectedSet = new Set(polyExtrudeSelectedSections);
+                  const arrowSz = 7.5 / zoom;
+                  const offset = 18 / zoom;
+                  const isPolyExtrude = rectToolPanel === 'extrude';
+                  const isPolySubdivide = rectToolPanel === 'subdivide';
+                  const showPolyGrid = isPolySubdivide || Boolean(room.subdivision);
+                  const u = 1 / zoom;
+                  const polyBarY = polyMaxY + (isPolyExtrude ? 36 : 24) * u;
+                  const barRot = -room.rotationDeg - activeSheet.canvasRotationDeg;
+
+                  const polyBox = getWorldPolygonBoundingBox(pts);
+                  const polyTotalW = Math.max(12, polyBox.maxX - polyBox.minX);
+                  const polyTotalH = Math.max(12, polyBox.maxY - polyBox.minY);
+                  const normGridCols = normalizeSplits(subdivideColSplits, subdivideCols);
+                  const normGridRows = normalizeSplits(subdivideRowSplits, subdivideRows);
+                  const polyGapPx = isPolySubdivide
+                    ? Math.max(
+                        0,
+                        (parseFloat(subdivideGapInput) || 0) *
+                          (dimUnit === 'ft' ? 0.3048 : 1) *
+                          activeSheet.pixelsPerMeter
+                      )
+                    : 0;
+                  const polyGridCells = showPolyGrid
+                    ? computeSubdividedPolygonsWithSplits(
+                        room,
+                        subdivideColSplits,
+                        subdivideRowSplits,
+                        subdivideCols,
+                        subdivideRows,
+                        polyGapPx
+                      )
+                    : [];
+                  const canSplitPolyGrid = subdivideCols * subdivideRows > 1 && polyGridCells.length > 1;
+
+                  return (
+                    <g>
+                      {/* Polygon Grid Subdivision Preview + Slidable Handles (visible in Subdivision mode or on extruded subdivided polygons) */}
+                      {showPolyGrid && (
+                        <g>
+                          {polyGridCells.map((cell, cIdx) => {
+                            const worldCellPts = cell.points.map((cp) => {
+                              const offsetPt = rotatePointAround(
+                                { x: cell.cx + (cp.x - cell.cx), y: cell.cy + (cp.y - cell.cy) },
+                                { x: cell.cx, y: cell.cy },
+                                cell.rotationDeg
+                              );
+                              return rotatePointAround(
+                                offsetPt,
+                                { x: room.cx, y: room.cy },
+                                -room.rotationDeg
+                              );
+                            });
+                            const cellMid = {
+                              x: worldCellPts.reduce((s, p) => s + p.x, 0) / worldCellPts.length,
+                              y: worldCellPts.reduce((s, p) => s + p.y, 0) / worldCellPts.length,
+                            };
+                            return (
+                              <g key={`pgrid_${cIdx}`} style={{ pointerEvents: 'none' }}>
+                                <polygon
+                                  points={worldCellPts.map((p) => `${p.x},${p.y}`).join(' ')}
+                                  fill={isPolySubdivide ? 'rgba(6, 182, 212, 0.14)' : 'rgba(6, 182, 212, 0.05)'}
+                                  stroke="#22d3ee"
+                                  strokeWidth={1.2 / zoom}
+                                  strokeDasharray={`${5 / zoom} ${3 / zoom}`}
+                                />
+                                {cell.widthPx * zoom > 44 && cell.heightPx * zoom > 28 && isPolySubdivide && (
+                                  <text
+                                    x={cellMid.x}
+                                    y={cellMid.y + 3 / zoom}
+                                    textAnchor="middle"
+                                    fill="#cffafe"
+                                    fontSize={8.5 / zoom}
+                                    fontFamily="JetBrains Mono, monospace"
+                                    transform={`rotate(${barRot}, ${cellMid.x}, ${cellMid.y})`}
+                                  >
+                                    {(cell.widthPx / activeSheet.pixelsPerMeter).toFixed(1)}×
+                                    {(cell.heightPx / activeSheet.pixelsPerMeter).toFixed(1)}m
+                                  </text>
+                                )}
+                              </g>
+                            );
+                          })}
+
+                          {/* Draggable Vertical Grid Split Handles */}
+                          {normGridCols.map((frac, sIdx) => {
+                            const xPos = polyBox.minX + frac * polyTotalW;
+                            const midY = (polyBox.minY + polyBox.maxY) / 2;
+                            return (
+                              <g
+                                key={`pslide_c_${sIdx}`}
+                                style={{ cursor: 'ew-resize' }}
+                                onMouseDown={(e) =>
+                                  handleShapeMouseDown(e, room, 'slide-subdivide-col', sIdx)
+                                }
+                              >
+                                <line x1={xPos} y1={polyBox.minY} x2={xPos} y2={polyBox.maxY} stroke="transparent" strokeWidth={12 / zoom} />
+                                <line x1={xPos} y1={polyBox.minY} x2={xPos} y2={polyBox.maxY} stroke="#22d3ee" strokeWidth={1.8 / zoom} strokeDasharray={isPolySubdivide ? undefined : `${4 / zoom} ${2 / zoom}`} />
+                                <rect x={xPos - 5 / zoom} y={midY - 10 / zoom} width={10 / zoom} height={20 / zoom} rx={4 / zoom} fill="#0f172a" stroke="#22d3ee" strokeWidth={1.5 / zoom} />
+                                <line x1={xPos - 1.5 / zoom} y1={midY - 4 / zoom} x2={xPos - 1.5 / zoom} y2={midY + 4 / zoom} stroke="#67e8f9" strokeWidth={1 / zoom} />
+                                <line x1={xPos + 1.5 / zoom} y1={midY - 4 / zoom} x2={xPos + 1.5 / zoom} y2={midY + 4 / zoom} stroke="#67e8f9" strokeWidth={1 / zoom} />
+                              </g>
+                            );
+                          })}
+
+                          {/* Draggable Horizontal Grid Split Handles */}
+                          {normGridRows.map((frac, sIdx) => {
+                            const yPos = polyBox.minY + frac * polyTotalH;
+                            const midX = (polyBox.minX + polyBox.maxX) / 2;
+                            return (
+                              <g
+                                key={`pslide_r_${sIdx}`}
+                                style={{ cursor: 'ns-resize' }}
+                                onMouseDown={(e) =>
+                                  handleShapeMouseDown(e, room, 'slide-subdivide-row', sIdx)
+                                }
+                              >
+                                <line x1={polyBox.minX} y1={yPos} x2={polyBox.maxX} y2={yPos} stroke="transparent" strokeWidth={12 / zoom} />
+                                <line x1={polyBox.minX} y1={yPos} x2={polyBox.maxX} y2={yPos} stroke="#22d3ee" strokeWidth={1.8 / zoom} strokeDasharray={isPolySubdivide ? undefined : `${4 / zoom} ${2 / zoom}`} />
+                                <rect x={midX - 10 / zoom} y={yPos - 5 / zoom} width={20 / zoom} height={10 / zoom} rx={4 / zoom} fill="#0f172a" stroke="#22d3ee" strokeWidth={1.5 / zoom} />
+                                <line x1={midX - 4 / zoom} y1={yPos - 1.5 / zoom} x2={midX + 4 / zoom} y2={yPos - 1.5 / zoom} stroke="#67e8f9" strokeWidth={1 / zoom} />
+                                <line x1={midX - 4 / zoom} y1={yPos + 1.5 / zoom} x2={midX + 4 / zoom} y2={yPos + 1.5 / zoom} stroke="#67e8f9" strokeWidth={1 / zoom} />
+                              </g>
+                            );
+                          })}
+                        </g>
+                      )}
+
+                      {/* Clickable Edge Selector Strips on all edges */}
+                      {pts.map((a, idx) => {
+                        const b = pts[(idx + 1) % n];
+                        const isSelEdge = idx === activeIdx;
+                        return (
+                          <line
+                            key={`poly_ext_sel_${idx}`}
+                            x1={a.x}
+                            y1={a.y}
+                            x2={b.x}
+                            y2={b.y}
+                            stroke={isSelEdge ? (isPolyExtrude ? '#fbbf24' : '#22d3ee') : 'transparent'}
+                            strokeWidth={(isSelEdge ? 3.2 : 8) / zoom}
+                            style={{ cursor: 'pointer' }}
+                            onMouseDown={(e) => {
+                              e.stopPropagation();
+                              selectPolySubdivisionEdge(idx, room);
+                            }}
+                          />
+                        );
+                      })}
+
+                      {/* Active Edge Subdivided Sections + Sliding Split Dots + Outward Extrude Handles */}
+                      {(() => {
+                        const a = pts[activeIdx];
+                        const b = pts[(activeIdx + 1) % n];
+                        const dx = b.x - a.x;
+                        const dy = b.y - a.y;
+                        const len = Math.hypot(dx, dy) || 1;
+                        const nx = (dy / len) * areaSign;
+                        const ny = (-dx / len) * areaSign;
+                        const normalAngleDeg = (Math.atan2(ny, nx) * 180) / Math.PI;
+
+                        return (
+                          <>
+                            {Array.from({ length: polyExtrudeSectionCount }, (_, secIdx) => {
+                              const t0 = bounds[secIdx];
+                              const t1 = bounds[secIdx + 1];
+                              const tm = (t0 + t1) / 2;
+                              const hx = a.x + dx * tm + nx * offset;
+                              const hy = a.y + dy * tm + ny * offset;
+                              const isSecActive = isPolyExtrude && selectedSet.has(secIdx);
+                              return (
+                                <g key={`poly_sec_${secIdx}`}>
+                                  <line
+                                    x1={a.x + dx * t0}
+                                    y1={a.y + dy * t0}
+                                    x2={a.x + dx * t1}
+                                    y2={a.y + dy * t1}
+                                    stroke={isSecActive ? '#f59e0b' : secIdx % 2 === 0 ? '#22d3ee' : '#38bdf8'}
+                                    strokeWidth={(isSecActive ? 4.5 : 2.6) / zoom}
+                                    style={{ pointerEvents: 'none' }}
+                                  />
+                                  {isPolyExtrude && (
+                                    <g
+                                      transform={`translate(${hx}, ${hy}) rotate(${normalAngleDeg})`}
+                                      style={{ cursor: 'pointer' }}
+                                      onMouseDown={(e) =>
+                                        handleShapeMouseDown(
+                                          e,
+                                          room,
+                                          'extrude-poly-edge',
+                                          secIdx,
+                                          undefined,
+                                          activeIdx
+                                        )
+                                      }
+                                    >
+                                      <circle
+                                        cx={0}
+                                        cy={0}
+                                        r={arrowSz * 1.05}
+                                        fill={isSecActive ? '#f59e0b' : '#0f172a'}
+                                        stroke={isSecActive ? '#fef3c7' : '#fbbf24'}
+                                        strokeWidth={1.6 / zoom}
+                                      />
+                                      <polygon
+                                        points={`${arrowSz * 0.55},0 ${-arrowSz * 0.42},${-arrowSz * 0.44} ${-arrowSz * 0.42},${arrowSz * 0.44}`}
+                                        fill={isSecActive ? '#0f172a' : '#fbbf24'}
+                                      />
+                                    </g>
+                                  )}
+                                </g>
+                              );
+                            })}
+
+                            {/* Manually Slidable Split Handles along Selected Polygon Edge */}
+                            {normPolySplits.map((frac, spIdx) => {
+                              const sx = a.x + dx * frac;
+                              const sy = a.y + dy * frac;
+                              const edgeAngleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+                              return (
+                                <g
+                                  key={`poly_split_${spIdx}`}
+                                  transform={`translate(${sx}, ${sy}) rotate(${edgeAngleDeg})`}
+                                  style={{ cursor: 'grab' }}
+                                  onMouseDown={(e) =>
+                                    handleShapeMouseDown(
+                                      e,
+                                      room,
+                                      'slide-poly-edge-split',
+                                      spIdx,
+                                      undefined,
+                                      activeIdx
+                                    )
+                                  }
+                                >
+                                  <rect
+                                    x={-5 / zoom}
+                                    y={-9 / zoom}
+                                    width={10 / zoom}
+                                    height={18 / zoom}
+                                    rx={4 / zoom}
+                                    fill="#0f172a"
+                                    stroke="#22d3ee"
+                                    strokeWidth={1.7 / zoom}
+                                  />
+                                  <line
+                                    x1={0}
+                                    y1={-4.5 / zoom}
+                                    x2={0}
+                                    y2={4.5 / zoom}
+                                    stroke="#67e8f9"
+                                    strokeWidth={1.3 / zoom}
+                                  />
+                                </g>
+                              );
+                            })}
+                          </>
+                        );
+                      })()}
+
+                      {/* On-Shape Floating Polygon Subdivision & Extrude Stepper */}
+                      <g transform={`translate(${room.cx}, ${polyBarY}) rotate(${barRot})`}>
+                        <rect
+                          x={-152 * u}
+                          y={-11 * u}
+                          width={304 * u}
+                          height={22 * u}
+                          rx={5 * u}
+                          fill="rgba(15, 23, 42, 0.94)"
+                          stroke="#22d3ee"
+                          strokeWidth={1.1 * u}
+                          onMouseDown={(e) => e.stopPropagation()}
+                        />
+                        {/* Grid Cols */}
+                        <text x={-144 * u} y={3.5 * u} fill="#94a3b8" fontSize={8.5 * u} fontFamily="JetBrains Mono, monospace" style={{ pointerEvents: 'none' }}>C</text>
+                        <g style={{ cursor: 'pointer' }} onMouseDown={(e) => { e.stopPropagation(); updateSubdivideCols(subdivideCols - 1, room); }}>
+                          <rect x={-135 * u} y={-7.5 * u} width={13 * u} height={15 * u} rx={3 * u} fill="#1e293b" stroke="#475569" strokeWidth={0.8 * u} />
+                          <text x={-128.5 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">-</text>
+                        </g>
+                        <text x={-114 * u} y={3.5 * u} textAnchor="middle" fill="#67e8f9" fontSize={9 * u} fontWeight="700" fontFamily="JetBrains Mono, monospace" style={{ pointerEvents: 'none' }}>{subdivideCols}</text>
+                        <g style={{ cursor: 'pointer' }} onMouseDown={(e) => { e.stopPropagation(); updateSubdivideCols(subdivideCols + 1, room); }}>
+                          <rect x={-106 * u} y={-7.5 * u} width={13 * u} height={15 * u} rx={3 * u} fill="#1e293b" stroke="#475569" strokeWidth={0.8 * u} />
+                          <text x={-99.5 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">+</text>
+                        </g>
+                        {/* Grid Rows */}
+                        <text x={-87 * u} y={3.5 * u} fill="#94a3b8" fontSize={8.5 * u} fontFamily="JetBrains Mono, monospace" style={{ pointerEvents: 'none' }}>R</text>
+                        <g style={{ cursor: 'pointer' }} onMouseDown={(e) => { e.stopPropagation(); updateSubdivideRows(subdivideRows - 1, room); }}>
+                          <rect x={-78 * u} y={-7.5 * u} width={13 * u} height={15 * u} rx={3 * u} fill="#1e293b" stroke="#475569" strokeWidth={0.8 * u} />
+                          <text x={-71.5 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">-</text>
+                        </g>
+                        <text x={-57 * u} y={3.5 * u} textAnchor="middle" fill="#67e8f9" fontSize={9 * u} fontWeight="700" fontFamily="JetBrains Mono, monospace" style={{ pointerEvents: 'none' }}>{subdivideRows}</text>
+                        <g style={{ cursor: 'pointer' }} onMouseDown={(e) => { e.stopPropagation(); updateSubdivideRows(subdivideRows + 1, room); }}>
+                          <rect x={-49 * u} y={-7.5 * u} width={13 * u} height={15 * u} rx={3 * u} fill="#1e293b" stroke="#475569" strokeWidth={0.8 * u} />
+                          <text x={-42.5 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">+</text>
+                        </g>
+                        {/* Split Grid */}
+                        <g
+                          style={{ cursor: canSplitPolyGrid ? 'pointer' : 'not-allowed', opacity: canSplitPolyGrid ? 1 : 0.45 }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            if (canSplitPolyGrid) handleSubdivideSelectedShape(subdivideCols, subdivideRows);
+                          }}
+                        >
+                          <rect x={-31 * u} y={-7.5 * u} width={38 * u} height={15 * u} rx={3 * u} fill="#0891b2" stroke="#22d3ee" strokeWidth={0.8 * u} />
+                          <text x={-12 * u} y={3 * u} textAnchor="middle" fill="#ffffff" fontSize={8 * u} fontWeight="700" fontFamily="Plus Jakarta Sans, sans-serif">
+                            Split
+                          </text>
+                        </g>
+                        {/* Edge Sections */}
+                        <text
+                          x={14 * u}
+                          y={3.5 * u}
+                          fill="#67e8f9"
+                          fontSize={8.5 * u}
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, monospace"
+                          style={{ pointerEvents: 'none' }}
+                        >
+                          E{activeIdx + 1}
+                        </text>
+                        <g
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            updatePolyEdgeSections(polyExtrudeSectionCount - 1, room);
+                          }}
+                        >
+                          <rect x={31 * u} y={-7.5 * u} width={13 * u} height={15 * u} rx={3 * u} fill="#1e293b" stroke="#475569" strokeWidth={0.8 * u} />
+                          <text x={37.5 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">-</text>
+                        </g>
+                        <text
+                          x={60 * u}
+                          y={3.5 * u}
+                          textAnchor="middle"
+                          fill="#e2e8f0"
+                          fontSize={8.5 * u}
+                          fontFamily="JetBrains Mono, monospace"
+                          style={{ pointerEvents: 'none' }}
+                        >
+                          {polyExtrudeSectionCount}S
+                        </text>
+                        <g
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            updatePolyEdgeSections(polyExtrudeSectionCount + 1, room);
+                          }}
+                        >
+                          <rect x={76 * u} y={-7.5 * u} width={13 * u} height={15 * u} rx={3 * u} fill="#1e293b" stroke="#475569" strokeWidth={0.8 * u} />
+                          <text x={82.5 * u} y={3 * u} textAnchor="middle" fill="#e2e8f0" fontSize={10 * u} fontFamily="JetBrains Mono, monospace">+</text>
+                        </g>
+                        <g
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            setRectToolPanel((p) => (p === 'extrude' ? 'none' : 'extrude'));
+                          }}
+                        >
+                          <rect
+                            x={95 * u}
+                            y={-7.5 * u}
+                            width={50 * u}
+                            height={15 * u}
+                            rx={3 * u}
+                            fill={isPolyExtrude ? '#d97706' : '#1e293b'}
+                            stroke="#f59e0b"
+                            strokeWidth={0.8 * u}
+                          />
+                          <text
+                            x={120 * u}
+                            y={3 * u}
+                            textAnchor="middle"
+                            fill={isPolyExtrude ? '#ffffff' : '#fcd34d'}
+                            fontSize={8.5 * u}
+                            fontWeight="700"
+                            fontFamily="Plus Jakarta Sans, sans-serif"
+                          >
+                            Extrude
+                          </text>
+                        </g>
+                      </g>
+                    </g>
+                  );
+                })()}
 
               {/* Dedicated Center Relocate Grip Handle */}
               <circle
@@ -2682,7 +5470,7 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                 style={{ cursor: 'move' }}
                 onMouseDown={(e) => {
                   e.stopPropagation();
-                  setSelectedRoomId(room.id);
+                  setSelectedRoomIds([room.id]);
                   const pt = clientToImagePoint(e.clientX, e.clientY);
                   if (!pt) return;
                   dragSessionRef.current = {
@@ -2903,11 +5691,334 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
           </div>
         </div>
       ) : (
-        /* SIDE-BY-SIDE VIEW: Architectural Drawing (Left) & Mapped Rooms Table + Geometry Editor (Right) */
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch">
-          {/* LEFT PANEL: Architectural Plan Canvas & CAD Controls */}
-          <div className="lg:col-span-7 bg-white dark:bg-[#0f172a] border border-slate-300 dark:border-slate-800 rounded-lg flex flex-col overflow-hidden min-h-[540px] lg:h-[calc(100vh-175px)] shadow-xs dark:shadow-none">
-            {/* Sheet Switcher & Auto-Read Bar */}
+        /* WORKSPACE: Left CAD Tool Dock (all tools + shortcuts) | Center Canvas | Right Table & Inspector */
+        <div className="flex flex-col lg:flex-row gap-3 items-stretch">
+          {/* LEFT SIDE CAD TOOL DOCK: All Floor Plan Tools + Keyboard Shortcuts */}
+          <aside
+            aria-label="Floor plan tools"
+            className="w-full lg:w-[196px] xl:w-[212px] shrink-0 bg-white dark:bg-[#0f172a] border border-slate-300 dark:border-slate-800 rounded-lg p-2.5 flex flex-col gap-2.5 lg:h-[calc(100vh-175px)] lg:overflow-y-auto shadow-xs dark:shadow-none"
+          >
+            {/* Section 1: Draw & Selection Tools */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Draw &amp; Select
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowShortcutsHelp((v) => !v)}
+                  className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors ${
+                    showShortcutsHelp
+                      ? 'bg-cyan-100 dark:bg-cyan-600/25 text-cyan-800 dark:text-cyan-200 border-cyan-400 dark:border-cyan-500/50'
+                      : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700 hover:text-slate-950 dark:hover:text-white'
+                  }`}
+                  title="Show keyboard shortcuts (?)"
+                >
+                  <Keyboard className="w-3 h-3" />
+                  <span>?</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-6 lg:grid-cols-1 gap-1">
+                {(
+                  [
+                    { id: 'select', label: 'Select / Drag', shortcut: 'V', icon: <MousePointer className="w-3.5 h-3.5 shrink-0" /> },
+                    { id: 'rect', label: 'Rectangle', shortcut: 'R', icon: <Square className="w-3.5 h-3.5 shrink-0" /> },
+                    { id: 'polygon', label: 'Polygon', shortcut: 'P', icon: <Hexagon className="w-3.5 h-3.5 shrink-0" /> },
+                    { id: 'circle', label: 'Circle', shortcut: 'C', icon: <Circle className="w-3.5 h-3.5 shrink-0" /> },
+                    { id: 'calibrate', label: 'Calibrate', shortcut: 'K', icon: <Crosshair className="w-3.5 h-3.5 shrink-0" /> },
+                    { id: 'measure', label: 'Measure', shortcut: 'D', icon: <Ruler className="w-3.5 h-3.5 shrink-0" /> },
+                  ] as { id: ActiveTool; label: string; shortcut: string; icon: React.ReactNode }[]
+                ).map((tool) => {
+                  const isOn = activeTool === tool.id;
+                  return (
+                    <button
+                      key={tool.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTool(tool.id);
+                        setPolyPoints([]);
+                        setCalPts([]);
+                        setCalModalOpen(false);
+                      }}
+                      title={`${tool.label} (${tool.shortcut})`}
+                      className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                        isOn
+                          ? tool.id === 'calibrate'
+                            ? 'bg-amber-100 dark:bg-amber-600/25 text-amber-900 dark:text-amber-200 border-amber-400 dark:border-amber-500/50 font-semibold'
+                            : tool.id === 'measure'
+                            ? 'bg-cyan-100 dark:bg-cyan-600/25 text-cyan-900 dark:text-cyan-200 border-cyan-400 dark:border-cyan-500/50 font-semibold'
+                            : 'bg-emerald-100 dark:bg-emerald-600/25 text-emerald-900 dark:text-emerald-300 border-emerald-400 dark:border-emerald-500/50 font-semibold'
+                          : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-800 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-slate-950 dark:hover:text-white'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 truncate">
+                        {tool.icon}
+                        <span className="truncate">{tool.label}</span>
+                      </span>
+                      <kbd className="font-mono text-[10px] px-1 py-0 rounded bg-white/80 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 shrink-0">
+                        {tool.shortcut}
+                      </kbd>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Section 2: Shape Modify (Merge Multi-Select, Subdivision, Extrude Shape, Delete) */}
+            <div className="space-y-1 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <span className="block px-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Shape Operations
+              </span>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-1">
+                <button
+                  type="button"
+                  disabled={selectedSameSheetRooms.length < 2}
+                  onClick={handleMergeSelectedRooms}
+                  title="Shift+Click multiple shapes, then Merge into one shape (M)"
+                  className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                    selectedSameSheetRooms.length >= 2
+                      ? 'bg-amber-100 dark:bg-amber-600/25 hover:bg-amber-200 dark:hover:bg-amber-600/35 text-amber-950 dark:text-amber-200 border-amber-400 dark:border-amber-500/50 font-semibold'
+                      : 'bg-slate-50 dark:bg-slate-900/60 text-slate-400 dark:text-slate-600 border-slate-200 dark:border-slate-800/80 cursor-not-allowed'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 truncate">
+                    <Combine className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      Merge{selectedSameSheetRooms.length >= 2 ? ` (${selectedSameSheetRooms.length})` : ''}
+                    </span>
+                  </span>
+                  <kbd className="font-mono text-[10px] px-1 py-0 rounded bg-white/80 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 shrink-0">
+                    M
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!selectedRoom}
+                  onClick={() =>
+                    setRectToolPanel((p) => (p === 'subdivide' ? 'none' : 'subdivide'))
+                  }
+                  title="Subdivide selected Rectangle, Polygon, or Circle (S)"
+                  className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                    !selectedRoom
+                      ? 'bg-slate-50 dark:bg-slate-900/60 text-slate-400 dark:text-slate-600 border-slate-200 dark:border-slate-800/80 cursor-not-allowed'
+                      : rectToolPanel === 'subdivide'
+                      ? 'bg-cyan-100 dark:bg-cyan-600/25 text-cyan-900 dark:text-cyan-200 border-cyan-400 dark:border-cyan-500/50 font-semibold'
+                      : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-800 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-slate-950 dark:hover:text-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 truncate">
+                    <Grid2x2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Subdivision</span>
+                  </span>
+                  <kbd className="font-mono text-[10px] px-1 py-0 rounded bg-white/80 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 shrink-0">
+                    S
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!selectedRoom || selectedRoom.shapeType === 'circle'}
+                  onClick={() =>
+                    setRectToolPanel((p) => (p === 'extrude' ? 'none' : 'extrude'))
+                  }
+                  title="Extrude selected face, wing, or subdivided section of Rectangle or Polygon (E)"
+                  className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                    !selectedRoom || selectedRoom.shapeType === 'circle'
+                      ? 'bg-slate-50 dark:bg-slate-900/60 text-slate-400 dark:text-slate-600 border-slate-200 dark:border-slate-800/80 cursor-not-allowed'
+                      : rectToolPanel === 'extrude'
+                      ? 'bg-amber-100 dark:bg-amber-600/25 text-amber-900 dark:text-amber-200 border-amber-400 dark:border-amber-500/50 font-semibold'
+                      : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-800 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-slate-950 dark:hover:text-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 truncate">
+                    <ArrowUpFromLine className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Extrude Shape</span>
+                  </span>
+                  <kbd className="font-mono text-[10px] px-1 py-0 rounded bg-white/80 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 shrink-0">
+                    E
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={selectedRoomIds.length === 0}
+                  onClick={handleDeleteSelectedRooms}
+                  title="Delete selected shape(s) (Del)"
+                  className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                    selectedRoomIds.length > 0
+                      ? 'bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/40 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-500/40'
+                      : 'bg-slate-50 dark:bg-slate-900/60 text-slate-400 dark:text-slate-600 border-slate-200 dark:border-slate-800/80 cursor-not-allowed'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 truncate">
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      Delete{selectedRoomIds.length > 1 ? ` (${selectedRoomIds.length})` : ''}
+                    </span>
+                  </span>
+                  <kbd className="font-mono text-[10px] px-1 py-0 rounded bg-white/80 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 shrink-0">
+                    Del
+                  </kbd>
+                </button>
+              </div>
+            </div>
+
+            {/* Section 3: Auto-Read & Label Tools */}
+            <div className="space-y-1 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <span className="block px-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Label Extraction
+              </span>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-1">
+                <button
+                  type="button"
+                  onClick={() => setAutoExtractOnDraw((v) => !v)}
+                  className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                    autoExtractOnDraw
+                      ? 'bg-emerald-50 dark:bg-slate-800 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/40'
+                      : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-800 hover:text-slate-950 dark:hover:text-slate-200'
+                  }`}
+                  title="Automatically extract room label text when finishing a shape (A)"
+                >
+                  <span className="flex items-center gap-1.5 truncate">
+                    <ScanText className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Auto Name: {autoExtractOnDraw ? 'On' : 'Off'}</span>
+                  </span>
+                  <kbd className="font-mono text-[10px] px-1 py-0 rounded bg-white/80 dark:bg-slate-950/80 border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 shrink-0">
+                    A
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={autoReadLoading}
+                  onClick={() => handleAutoReadFloorPlan('vision')}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-cyan-50 dark:bg-cyan-600/20 hover:bg-cyan-100 dark:hover:bg-cyan-600/35 disabled:opacity-50 text-cyan-800 dark:text-cyan-200 border border-cyan-300 dark:border-cyan-500/40 text-[11px] font-semibold transition-colors whitespace-nowrap"
+                  title="Automatically read room labels, printed dimensions & map overlays from the uploaded floor plan"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-300 shrink-0" />
+                  <span className="truncate">{autoReadLoading ? 'Reading...' : 'Auto Read Plan'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={autoReadLoading}
+                  onClick={() => handleAutoReadFloorPlan('ocr')}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-slate-50 dark:bg-slate-900 hover:bg-slate-200 dark:hover:bg-slate-800 disabled:opacity-50 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-800 text-[11px] font-medium transition-colors whitespace-nowrap"
+                  title="Run browser OCR on drawing text & dimensions"
+                >
+                  <ScanText className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span className="truncate">OCR Scan</span>
+                </button>
+
+                {activeSheet.extractedTexts && activeSheet.extractedTexts.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={autoReadLoading}
+                    onClick={() => handleAutoReadFloorPlan('pdf')}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-slate-50 dark:bg-slate-900 hover:bg-slate-200 dark:hover:bg-slate-800 disabled:opacity-50 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-800 text-[11px] font-medium transition-colors whitespace-nowrap"
+                    title="Scan embedded CAD PDF text layer directly offline"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span className="truncate">PDF Text</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Section 4: View Zoom & Sheet Rotation */}
+            <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <span className="block px-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                View &amp; Rotate
+              </span>
+
+              <div className="flex items-center justify-between gap-1 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded px-1.5 py-1">
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Number(Math.max(0.15, z / 1.2).toFixed(3)))}
+                  className="p-1 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800 rounded"
+                  title="Zoom out (-)"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <span className="font-mono tabular-nums text-[11px] text-slate-700 dark:text-slate-300 text-center">
+                  {Math.round(zoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Number(Math.min(5, z * 1.2).toFixed(3)))}
+                  className="p-1 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800 rounded"
+                  title="Zoom in (+)"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fitSheetToViewport(activeSheet)}
+                  className="p-1 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800 rounded"
+                  title="Fit floor plan to view (F or 0)"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-1 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded px-1.5 py-1">
+                <Compass className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
+                <button
+                  type="button"
+                  onClick={() => rotateSheetBy(-90)}
+                  className="p-1 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800 rounded"
+                  title="Rotate floor plan -90° ([)"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+                <input
+                  type="number"
+                  min={-180}
+                  max={180}
+                  step={1}
+                  value={activeSheet.canvasRotationDeg}
+                  onChange={(e) =>
+                    updateActiveSheet({
+                      canvasRotationDeg: normalizeDeg(parseFloat(e.target.value) || 0),
+                    })
+                  }
+                  className="w-11 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 text-center font-mono tabular-nums text-[11px] text-cyan-700 dark:text-cyan-300 focus:outline-none focus:border-cyan-500"
+                  title="Drawing rotation angle (-180° to +180°)"
+                />
+                <button
+                  type="button"
+                  onClick={() => rotateSheetBy(90)}
+                  className="p-1 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800 rounded"
+                  title="Rotate floor plan +90° (])"
+                >
+                  <RotateCw className="w-3 h-3" />
+                </button>
+                {activeSheet.canvasRotationDeg !== 0 && (
+                  <button
+                    type="button"
+                    onClick={() => updateActiveSheet({ canvasRotationDeg: 0 })}
+                    className="text-[10px] text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white px-0.5"
+                    title="Reset rotation to 0°"
+                  >
+                    0°
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-auto pt-2 border-t border-slate-200 dark:border-slate-800 text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed hidden lg:block">
+              <div><strong className="text-slate-700 dark:text-slate-300">Shift+Click</strong> shapes to multi-select &amp; merge (<span className="font-mono">M</span>)</div>
+              <div><strong className="text-slate-700 dark:text-slate-300">Shift+Drag</strong> empty canvas for box select</div>
+            </div>
+          </aside>
+
+          {/* CENTER PANEL: Sheet Bar + Architectural Drawing Canvas */}
+          <div className="flex-1 min-w-0 bg-white dark:bg-[#0f172a] border border-slate-300 dark:border-slate-800 rounded-lg flex flex-col overflow-hidden min-h-[540px] lg:h-[calc(100vh-175px)] shadow-xs dark:shadow-none">
+            {/* Compact Sheet Switcher & Floor Level Bar */}
             <div className="px-3 py-1.5 border-b border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-[#0b111d] flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
                 {sheets.map((sheet) => {
@@ -2929,6 +6040,9 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                           setActiveFloor(sheet.defaultFloor);
                           setPolyPoints([]);
                           setCalPts([]);
+                          setMeasurePoints([]);
+                          setMeasureClosed(false);
+                          setMeasureCompleted(false);
                         }}
                         className="truncate max-w-[140px]"
                       >
@@ -2956,193 +6070,52 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 text-[11px] shrink-0">
-                <div className="flex items-center gap-1">
-                  <Layers className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
-                  <span className="text-slate-600 dark:text-slate-400">Level:</span>
-                  <select
-                    value={activeFloor}
-                    onChange={(e) => {
-                      setActiveFloor(e.target.value);
-                      updateActiveSheet({ defaultFloor: e.target.value });
-                    }}
-                    className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-0.5 text-[11px] text-slate-950 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
-                  >
-                    {FLOOR_OPTIONS.map((fl) => (
-                      <option key={fl} value={fl}>
-                        {fl}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {/* Auto Read Room Labels & Dimensions */}
-                <button
-                  type="button"
-                  disabled={autoReadLoading}
-                  onClick={() => handleAutoReadFloorPlan('vision')}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded bg-cyan-50 dark:bg-cyan-600/20 hover:bg-cyan-100 dark:hover:bg-cyan-600/35 disabled:opacity-50 text-cyan-800 dark:text-cyan-200 border border-cyan-300 dark:border-cyan-500/40 font-semibold transition-colors whitespace-nowrap"
-                  title="Automatically read room labels, printed dimensions & map overlays from the uploaded floor plan"
+              <div className="flex items-center gap-1.5 text-[11px] shrink-0">
+                <Layers className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
+                <span className="text-slate-600 dark:text-slate-400">Level:</span>
+                <select
+                  value={activeFloor}
+                  onChange={(e) => {
+                    setActiveFloor(e.target.value);
+                    updateActiveSheet({ defaultFloor: e.target.value });
+                  }}
+                  className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-0.5 text-[11px] text-slate-950 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-300" />
-                  <span>{autoReadLoading ? 'Reading Plan...' : 'Auto Read Labels & Dims'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={autoReadLoading}
-                  onClick={() => handleAutoReadFloorPlan('ocr')}
-                  className="flex items-center gap-1 px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 transition-colors whitespace-nowrap"
-                  title="Run fast browser OCR directly on drawing text & dimensions (works offline from Gemini API)"
-                >
-                  <ScanText className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                  <span>OCR Scan</span>
-                </button>
-
-                {activeSheet.extractedTexts && activeSheet.extractedTexts.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={autoReadLoading}
-                    onClick={() => handleAutoReadFloorPlan('pdf')}
-                    className="flex items-center gap-1 px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 transition-colors whitespace-nowrap"
-                    title="Scan embedded CAD PDF text layer directly offline"
-                  >
-                    <FileText className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                    <span>PDF Text</span>
-                  </button>
-                )}
+                  {FLOOR_OPTIONS.map((fl) => (
+                    <option key={fl} value={fl}>
+                      {fl}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
-            {/* CAD Toolbar: Tools, Auto-Extract Toggle, Drawing Rotation & Zoom */}
-            <div className="px-3 py-2 border-b border-slate-300 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1">
-                {(
-                  [
-                    { id: 'select', label: 'Select / Drag', icon: <MousePointer className="w-3.5 h-3.5" /> },
-                    { id: 'rect', label: 'Rectangle', icon: <Square className="w-3.5 h-3.5" /> },
-                    { id: 'polygon', label: 'Polygon', icon: <Hexagon className="w-3.5 h-3.5" /> },
-                    { id: 'circle', label: 'Circle', icon: <Circle className="w-3.5 h-3.5" /> },
-                    { id: 'calibrate', label: 'Calibrate', icon: <Ruler className="w-3.5 h-3.5" /> },
-                  ] as { id: ActiveTool; label: string; icon: React.ReactNode }[]
-                ).map((tool) => {
-                  const isOn = activeTool === tool.id;
-                  return (
-                    <button
-                      key={tool.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveTool(tool.id);
-                        setPolyPoints([]);
-                        setCalPts([]);
-                        setCalModalOpen(false);
-                      }}
-                      className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
-                        isOn
-                          ? tool.id === 'calibrate'
-                            ? 'bg-amber-100 dark:bg-amber-600/25 text-amber-900 dark:text-amber-200 border-amber-400 dark:border-amber-500/50'
-                            : 'bg-emerald-100 dark:bg-emerald-600/25 text-emerald-900 dark:text-emerald-300 border-emerald-400 dark:border-emerald-500/50'
-                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-800 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-slate-950 dark:hover:text-white'
-                      }`}
-                    >
-                      {tool.icon}
-                      <span>{tool.label}</span>
-                    </button>
-                  );
-                })}
-
+            {/* Keyboard Shortcuts Quick Reference Bar (toggled via ? key or button) */}
+            {showShortcutsHelp && (
+              <div className="px-3 py-2 bg-slate-100 dark:bg-slate-900 border-b border-slate-300 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-700 dark:text-slate-300">
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">V</kbd> Select</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">R</kbd> Rect</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">P</kbd> Polygon</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">C</kbd> Circle</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">K</kbd> Calibrate</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">D</kbd> Measure</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">M</kbd> Merge</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">S</kbd> Subdivision</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">E</kbd> Extrude</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">A</kbd> Auto Name</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">+ / - / F</kbd> Zoom / Fit</span>
+                  <span><kbd className="font-mono px-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded">[ / ]</kbd> Rotate</span>
+                </div>
                 <button
                   type="button"
-                  onClick={() => setAutoExtractOnDraw((v) => !v)}
-                  className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
-                    autoExtractOnDraw
-                      ? 'bg-emerald-50 dark:bg-slate-800 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/40'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-800 hover:text-slate-950 dark:hover:text-slate-200'
-                  }`}
-                  title="Automatically extract room label text when finishing a Rectangle, Polygon, or Circle"
+                  onClick={() => setShowShortcutsHelp(false)}
+                  className="text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white font-semibold shrink-0"
                 >
-                  <ScanText className="w-3.5 h-3.5" />
-                  <span>Auto Name: {autoExtractOnDraw ? 'On' : 'Off'}</span>
+                  Close
                 </button>
               </div>
-
-              {/* Drawing Rotation & Zoom Controls */}
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <div className="flex items-center gap-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded px-1.5 py-0.5">
-                  <Compass className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
-                  <button
-                    type="button"
-                    onClick={() => rotateSheetBy(-90)}
-                    className="p-1 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
-                    title="Rotate floor plan 90° CCW"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                  </button>
-                  <input
-                    type="number"
-                    min={-180}
-                    max={180}
-                    step={1}
-                    value={activeSheet.canvasRotationDeg}
-                    onChange={(e) =>
-                      updateActiveSheet({
-                        canvasRotationDeg: normalizeDeg(parseFloat(e.target.value) || 0),
-                      })
-                    }
-                    className="w-12 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 text-center font-mono tabular-nums text-[11px] text-cyan-700 dark:text-cyan-300 focus:outline-none focus:border-cyan-500"
-                    title="Drawing rotation angle (-180° to +180°)"
-                  />
-                  <span className="text-[10px] text-slate-500">°</span>
-                  <button
-                    type="button"
-                    onClick={() => rotateSheetBy(90)}
-                    className="p-1 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
-                    title="Rotate floor plan 90° CW"
-                  >
-                    <RotateCw className="w-3 h-3" />
-                  </button>
-                  {activeSheet.canvasRotationDeg !== 0 && (
-                    <button
-                      type="button"
-                      onClick={() => updateActiveSheet({ canvasRotationDeg: 0 })}
-                      className="text-[10px] text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white px-1"
-                    >
-                      0°
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-0.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded px-1 py-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setZoom((z) => Number(Math.max(0.15, z / 1.2).toFixed(3)))}
-                    className="p-1 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
-                    title="Zoom out"
-                  >
-                    <ZoomOut className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="font-mono tabular-nums text-[11px] text-slate-700 dark:text-slate-300 px-1.5 min-w-[44px] text-center">
-                    {Math.round(zoom * 100)}%
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setZoom((z) => Number(Math.min(5, z * 1.2).toFixed(3)))}
-                    className="p-1 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
-                    title="Zoom in"
-                  >
-                    <ZoomIn className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => fitSheetToViewport(activeSheet)}
-                    className="p-1 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
-                    title="Fit floor plan to view"
-                  >
-                    <Maximize2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
+            )}
 
             {/* Contextual Tool Helper Bar: Calibrate OR Polygon Edge-Length Entry */}
             {(activeTool === 'calibrate' || activeTool === 'polygon') && (
@@ -3503,6 +6476,125 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                     </g>
                   )}
 
+                  {/* Live Extrusion Preview (Rectangle face/wing/subdivided-section OR Polygon edge section) */}
+                  {selectedRoom &&
+                    rectToolPanel === 'extrude' &&
+                    (selectedRoom.shapeType === 'rect' || selectedRoom.shapeType === 'polygon') &&
+                    (() => {
+                      const ppm = activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
+                      const previewDepthPx = extrudeDragPreview
+                        ? extrudeDragPreview.depthPx
+                        : (parseFloat(extrudeDepthInput) || 0) * (dimUnit === 'ft' ? 0.3048 : 1) * ppm;
+                      if (Math.abs(previewDepthPx) < 2) return null;
+
+                      let ext = null;
+                      if (selectedRoom.shapeType === 'rect') {
+                        const previewSide = extrudeDragPreview?.side || extrudeSide;
+                        ext =
+                          extrudeProfile === 'section'
+                            ? computeRectSectionExtrusion(
+                                selectedRoom,
+                                previewSide,
+                                previewDepthPx,
+                                previewSide === 'top' || previewSide === 'bottom' ? subdivideCols : subdivideRows,
+                                previewSide === 'top' || previewSide === 'bottom'
+                                  ? subdivideColSplits
+                                  : subdivideRowSplits,
+                                extrudeSelectedSections
+                              )
+                            : computeRectExtrusion(
+                                selectedRoom,
+                                previewSide,
+                                previewDepthPx,
+                                extrudeProfile,
+                                extrudeSpanPct
+                              );
+                      } else if (selectedRoom.shapeType === 'polygon') {
+                        const edgeIdx =
+                          extrudeDragPreview?.polyEdgeIndex !== undefined
+                            ? extrudeDragPreview.polyEdgeIndex
+                            : polyExtrudeEdgeIdx;
+                        ext = computePolygonEdgeExtrusion(
+                          selectedRoom,
+                          edgeIdx,
+                          previewDepthPx,
+                          polyExtrudeSectionCount,
+                          polyExtrudeSplits,
+                          polyExtrudeSelectedSections
+                        );
+                      }
+
+                      if (!ext) return null;
+                      return (
+                        <g style={{ pointerEvents: 'none' }}>
+                          {ext.shapeType === 'rect' ? (
+                            <g transform={`rotate(${ext.rotationDeg}, ${ext.cx}, ${ext.cy})`}>
+                              <rect
+                                x={ext.cx - ext.widthPx / 2}
+                                y={ext.cy - ext.heightPx / 2}
+                                width={ext.widthPx}
+                                height={ext.heightPx}
+                                fill="rgba(245, 158, 11, 0.16)"
+                                stroke="#fbbf24"
+                                strokeWidth={2.2 / zoom}
+                                strokeDasharray={`${6 / zoom} ${3 / zoom}`}
+                              />
+                            </g>
+                          ) : (
+                            <g transform={`rotate(${ext.rotationDeg}, ${ext.cx}, ${ext.cy})`}>
+                              <polygon
+                                points={ext.points.map((p) => `${p.x},${p.y}`).join(' ')}
+                                fill="rgba(245, 158, 11, 0.18)"
+                                stroke="#fbbf24"
+                                strokeWidth={2.2 / zoom}
+                                strokeDasharray={`${6 / zoom} ${3 / zoom}`}
+                              />
+                            </g>
+                          )}
+                          <g
+                            transform={`translate(${ext.cx}, ${ext.cy}) rotate(${-activeSheet.canvasRotationDeg})`}
+                          >
+                            <rect
+                              x={-44 / zoom}
+                              y={-11 / zoom}
+                              width={88 / zoom}
+                              height={20 / zoom}
+                              rx={4 / zoom}
+                              fill="#0f172a"
+                              stroke="#fbbf24"
+                              strokeWidth={1 / zoom}
+                            />
+                            <text
+                              x={0}
+                              y={3 / zoom}
+                              textAnchor="middle"
+                              fill="#fde68a"
+                              fontSize={9.5 / zoom}
+                              fontFamily="JetBrains Mono, monospace"
+                            >
+                              Extrude {previewDepthPx >= 0 ? '+' : ''}
+                              {(previewDepthPx / ppm).toFixed(2)}m
+                            </text>
+                          </g>
+                        </g>
+                      );
+                    })()}
+
+                  {/* Marquee Multi-Selection Box (Shift+Drag) */}
+                  {marqueeBox && (
+                    <rect
+                      x={Math.min(marqueeBox.x1, marqueeBox.x2)}
+                      y={Math.min(marqueeBox.y1, marqueeBox.y2)}
+                      width={Math.abs(marqueeBox.x2 - marqueeBox.x1)}
+                      height={Math.abs(marqueeBox.y2 - marqueeBox.y1)}
+                      fill="rgba(251, 191, 36, 0.14)"
+                      stroke="#fbbf24"
+                      strokeWidth={1.8 / zoom}
+                      strokeDasharray={`${5 / zoom} ${3 / zoom}`}
+                      style={{ pointerEvents: 'none' }}
+                    />
+                  )}
+
                   {/* Calibration Line */}
                   {calPts.length > 0 && (
                     <g>
@@ -3534,6 +6626,132 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                           cy={pt.y}
                           r={6 / zoom}
                           fill="#fbbf24"
+                          stroke="#0f172a"
+                          strokeWidth={1.5 / zoom}
+                        />
+                      ))}
+                    </g>
+                  )}
+
+                  {/* Calibrated Measure Polyline / Polygon Overlay */}
+                  {measurePoints.length > 0 && measureStats && (
+                    <g style={{ pointerEvents: 'none' }}>
+                      {measureClosed && measurePoints.length >= 3 && (
+                        <polygon
+                          points={measurePoints.map((p) => `${p.x},${p.y}`).join(' ')}
+                          fill="rgba(16, 185, 129, 0.14)"
+                          stroke="#10b981"
+                          strokeWidth={2.5 / zoom}
+                        />
+                      )}
+                      {!measureClosed && measurePoints.length >= 2 && (
+                        <polyline
+                          points={measurePoints.map((p) => `${p.x},${p.y}`).join(' ')}
+                          fill="none"
+                          stroke="#10b981"
+                          strokeWidth={2.6 / zoom}
+                        />
+                      )}
+                      {measureStats.liveSeg && (
+                        <line
+                          x1={measureStats.liveSeg.p1.x}
+                          y1={measureStats.liveSeg.p1.y}
+                          x2={measureStats.liveSeg.p2.x}
+                          y2={measureStats.liveSeg.p2.y}
+                          stroke="#fbbf24"
+                          strokeWidth={2.2 / zoom}
+                          strokeDasharray={`${5 / zoom} ${4 / zoom}`}
+                        />
+                      )}
+                      {measureStats.segments.map((seg, sIdx) => (
+                        <g
+                          key={`mseg_${sIdx}`}
+                          transform={`translate(${seg.midX}, ${seg.midY - 10 / zoom}) rotate(${-activeSheet.canvasRotationDeg})`}
+                        >
+                          <rect
+                            x={-30 / zoom}
+                            y={-8 / zoom}
+                            width={60 / zoom}
+                            height={15 / zoom}
+                            rx={3 / zoom}
+                            fill="#0f172a"
+                            stroke="#10b981"
+                            strokeWidth={1 / zoom}
+                          />
+                          <text
+                            x={0}
+                            y={2.5 / zoom}
+                            textAnchor="middle"
+                            fill="#6ee7b7"
+                            fontSize={9 / zoom}
+                            fontFamily="JetBrains Mono, monospace"
+                          >
+                            {dimUnit === 'ft' ? `${seg.lenFt.toFixed(2)}ft` : `${seg.lenM.toFixed(2)}m`}
+                          </text>
+                        </g>
+                      ))}
+                      {measureStats.liveSeg && measureStats.liveSeg.lenPx > 4 && (
+                        <g
+                          transform={`translate(${measureStats.liveSeg.midX}, ${measureStats.liveSeg.midY - 12 / zoom}) rotate(${-activeSheet.canvasRotationDeg})`}
+                        >
+                          <rect
+                            x={-32 / zoom}
+                            y={-9 / zoom}
+                            width={64 / zoom}
+                            height={16 / zoom}
+                            rx={3 / zoom}
+                            fill="#0f172a"
+                            stroke="#fbbf24"
+                            strokeWidth={1 / zoom}
+                          />
+                          <text
+                            x={0}
+                            y={2.5 / zoom}
+                            textAnchor="middle"
+                            fill="#fde68a"
+                            fontSize={9.5 / zoom}
+                            fontFamily="JetBrains Mono, monospace"
+                          >
+                            {dimUnit === 'ft'
+                              ? `${measureStats.liveSeg.lenFt.toFixed(2)}ft`
+                              : `${measureStats.liveSeg.lenM.toFixed(2)}m`}
+                          </text>
+                        </g>
+                      )}
+                      {measureClosed && measureStats.centroid && measureStats.areaSqm > 0 && (
+                        <g
+                          transform={`translate(${measureStats.centroid.x}, ${measureStats.centroid.y}) rotate(${-activeSheet.canvasRotationDeg})`}
+                        >
+                          <rect
+                            x={-44 / zoom}
+                            y={-11 / zoom}
+                            width={88 / zoom}
+                            height={20 / zoom}
+                            rx={4 / zoom}
+                            fill="rgba(15, 23, 42, 0.92)"
+                            stroke="#22d3ee"
+                            strokeWidth={1.1 / zoom}
+                          />
+                          <text
+                            x={0}
+                            y={3 / zoom}
+                            textAnchor="middle"
+                            fill="#67e8f9"
+                            fontSize={9.5 / zoom}
+                            fontWeight="700"
+                            fontFamily="JetBrains Mono, monospace"
+                          >
+                            {measureStats.areaSqm.toFixed(2)} m²
+                          </text>
+                        </g>
+                      )}
+                      {measurePoints.map((pt, i) => (
+                        <circle
+                          key={`mp_${i}`}
+                          cx={pt.x}
+                          cy={pt.y}
+                          r={(i === 0 && !measureClosed && measurePoints.length >= 3 ? 6.5 : 4.5) / zoom}
+                          fill={i === 0 && !measureClosed && measurePoints.length >= 3 ? '#fbbf24' : '#10b981'}
                           stroke="#0f172a"
                           strokeWidth={1.5 / zoom}
                         />
@@ -3574,6 +6792,117 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                 </div>
               )}
 
+              {/* Floating Calibration-Based Measure Readout Card */}
+              {(activeTool === 'measure' || measurePoints.length > 0) && (
+                <div
+                  onMouseDown={(e) => e.stopPropagation()}
+                  className="absolute top-3 right-3 bg-white/95 dark:bg-slate-950/95 border border-cyan-500/60 rounded-lg px-3 py-2 shadow-lg text-[11px] max-w-sm space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-1.5 font-bold text-slate-950 dark:text-white">
+                      <Ruler className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                      <span>Measure</span>
+                    </div>
+                    {activeSheet.isCalibrated ? (
+                      <span className="font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+                        Calibrated {activeSheet.pixelsPerMeter.toFixed(1)} px/m
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTool('calibrate');
+                          setCalPts([]);
+                        }}
+                        className="font-mono text-[10px] text-amber-700 dark:text-amber-300 hover:underline"
+                      >
+                        Default {activeSheet.pixelsPerMeter.toFixed(1)} px/m · Calibrate (K)
+                      </button>
+                    )}
+                  </div>
+
+                  {measurePoints.length === 0 ? (
+                    <div className="text-slate-600 dark:text-slate-400">
+                      Click points on the floor plan to measure distance &amp; area using sheet calibration.
+                    </div>
+                  ) : (
+                    measureStats && (
+                      <div className="space-y-1 font-mono tabular-nums">
+                        <div className="flex flex-wrap items-center gap-2 text-slate-900 dark:text-slate-100">
+                          <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                            Total: {measureStats.totalLenM.toFixed(2)} m
+                          </span>
+                          <span className="text-slate-400">·</span>
+                          <span>{measureStats.totalLenFt.toFixed(2)} ft</span>
+                        </div>
+                        {measureStats.lastSegment && (
+                          <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-600 dark:text-slate-400">
+                            <span>Seg: {measureStats.lastSegment.lenM.toFixed(2)} m</span>
+                            <span>ΔX: {measureStats.lastSegment.dxM.toFixed(2)} m</span>
+                            <span>ΔY: {measureStats.lastSegment.dyM.toFixed(2)} m</span>
+                          </div>
+                        )}
+                        {measurePoints.length >= 3 && (
+                          <div className="text-[10px] text-cyan-700 dark:text-cyan-300">
+                            Area: {measureStats.areaSqm.toFixed(2)} m² ({measureStats.areaSqft.toFixed(1)} sq.ft)
+                          </div>
+                        )}
+                      </div>
+                    )
+                  )}
+
+                  {measurePoints.length > 0 && (
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMeasurePoints((p) => p.slice(0, -1));
+                          setMeasureClosed(false);
+                          setMeasureCompleted(false);
+                        }}
+                        className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700"
+                      >
+                        Undo
+                      </button>
+                      {!measureCompleted && measurePoints.length >= 2 && (
+                        <button
+                          type="button"
+                          onClick={() => setMeasureCompleted(true)}
+                          className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                        >
+                          Finish
+                        </button>
+                      )}
+                      {measureCompleted && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMeasurePoints([]);
+                            setMeasureClosed(false);
+                            setMeasureCompleted(false);
+                            setActiveTool('measure');
+                          }}
+                          className="px-2 py-0.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold"
+                        >
+                          New Measure
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMeasurePoints([]);
+                          setMeasureClosed(false);
+                          setMeasureCompleted(false);
+                        }}
+                        className="ml-auto px-2 py-0.5 rounded text-slate-600 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Bottom Canvas Helper */}
               <div className="absolute bottom-2.5 left-3 right-3 pointer-events-none flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <div className="pointer-events-auto bg-white/95 dark:bg-slate-950/90 border border-slate-300 dark:border-slate-800 rounded px-2.5 py-1 text-slate-700 dark:text-slate-300 flex items-center gap-2 shadow-xs">
@@ -3587,14 +6916,14 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                 </div>
 
                 <div className="pointer-events-auto bg-white/95 dark:bg-slate-950/90 border border-slate-300 dark:border-slate-800 rounded px-2.5 py-1 text-slate-600 dark:text-slate-400 hidden sm:block shadow-xs">
-                  Drag shape in Select tool to relocate · Drag handles to resize/rotate · Arrow keys nudge
+                  Shift+Click shapes to select &amp; merge (M) · Drag handles to resize/extrude · Arrow keys nudge
                 </div>
               </div>
             </div>
           </div>
 
-          {/* RIGHT PANEL: Geometry/Resize Editor (when selected) + Side-by-Side Table */}
-          <div className="lg:col-span-5 bg-white dark:bg-[#0f172a] border border-slate-300 dark:border-slate-800 rounded-lg flex flex-col overflow-hidden min-h-[540px] lg:h-[calc(100vh-175px)] shadow-xs dark:shadow-none">
+          {/* RIGHT PANEL: Multi-Select Merge / Geometry Editor + Side-by-Side Table */}
+          <div className="w-full lg:w-[355px] xl:w-[405px] shrink-0 bg-white dark:bg-[#0f172a] border border-slate-300 dark:border-slate-800 rounded-lg flex flex-col overflow-hidden min-h-[540px] lg:h-[calc(100vh-175px)] shadow-xs dark:shadow-none">
             {/* Table Header & Floor Filter */}
             <div className="px-3.5 py-2.5 border-b border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-[#0b111d] space-y-2 shrink-0">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3674,7 +7003,49 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
               </div>
             </div>
 
-            {/* Selected Room Geometry, Resize, Relocate & Manual Edge Length Panel */}
+            {/* Multi-Selection & Merge Banner (when 2+ shapes selected via Shift+Click or Marquee) */}
+            {selectedSameSheetRooms.length >= 2 && selectedRoomsSummary && (
+              <div className="px-3.5 py-2.5 border-b border-amber-300 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-950/35 space-y-2 shrink-0 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-amber-950 dark:text-amber-200">
+                      {selectedRoomsSummary.count} Shapes Selected
+                    </div>
+                    <div className="font-mono tabular-nums text-[10px] text-amber-800 dark:text-amber-300/90">
+                      Combined area: {selectedRoomsSummary.areaSqm.toFixed(2)} m² · {selectedRoomsSummary.areaSqft.toFixed(1)} sq.ft
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleMergeSelectedRooms}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold transition-colors whitespace-nowrap"
+                      title="Merge selected shapes into one continuous polygon (M)"
+                    >
+                      <Combine className="w-3.5 h-3.5" />
+                      <span>Merge Shapes</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDeleteSelectedRooms}
+                      className="p-1.5 rounded bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                      title="Delete selected shapes (Del)"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRoomIds([])}
+                      className="px-2 py-1 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Selected Room Geometry, Resize, Subdivide, Extrude & Manual Edge Length Panel */}
             {selectedRoom && selectedRoomMetrics && (
               <div className="px-3.5 py-2.5 border-b border-slate-300 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-950/80 space-y-2 shrink-0 text-[11px]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3726,148 +7097,976 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                   </div>
                 </div>
 
-                {/* Rectangle Typed Resize */}
+                {/* Rectangle Typed Resize + Subdivide & Extrude Facility */}
                 {selectedRoom.shapeType === 'rect' && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <label className="flex items-center gap-1 text-slate-700 dark:text-slate-300">
-                      <span>Width ({dimUnit}):</span>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        value={typedWidthInput}
-                        onFocus={() => {
-                          focusedDimFieldRef.current = 'rect-w';
-                        }}
-                        onChange={(e) => {
-                          const next = acceptTwoDecimalInput(e.target.value, typedWidthInput);
-                          if (next === null) return;
-                          setTypedWidthInput(next);
-                          applyTypedRectSize(next, typedLengthInput);
-                        }}
-                        onBlur={() => {
-                          focusedDimFieldRef.current = null;
-                          const ppm = activeSheet && activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
-                          const mult = dimUnit === 'ft' ? FEET_PER_METER : 1;
-                          const parsed = parseFloat(typedWidthInput);
-                          if (!isNaN(parsed) && parsed > 0) {
-                            const rounded = Math.round(parsed * 100) / 100;
-                            applyTypedRectSize(rounded.toFixed(2), typedLengthInput);
-                            setTypedWidthInput(rounded.toFixed(2));
-                          } else {
-                            setTypedWidthInput((computeRoomMetrics(selectedRoom, ppm).widthM * mult).toFixed(2));
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.currentTarget.blur();
-                          }
-                        }}
-                        className="w-16 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded px-1.5 py-0.5 font-mono text-slate-950 dark:text-white"
-                      />
-                    </label>
-                    <label className="flex items-center gap-1 text-slate-700 dark:text-slate-300">
-                      <span>Length ({dimUnit}):</span>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        value={typedLengthInput}
-                        onFocus={() => {
-                          focusedDimFieldRef.current = 'rect-l';
-                        }}
-                        onChange={(e) => {
-                          const next = acceptTwoDecimalInput(e.target.value, typedLengthInput);
-                          if (next === null) return;
-                          setTypedLengthInput(next);
-                          applyTypedRectSize(typedWidthInput, next);
-                        }}
-                        onBlur={() => {
-                          focusedDimFieldRef.current = null;
-                          const ppm = activeSheet && activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
-                          const mult = dimUnit === 'ft' ? FEET_PER_METER : 1;
-                          const parsed = parseFloat(typedLengthInput);
-                          if (!isNaN(parsed) && parsed > 0) {
-                            const rounded = Math.round(parsed * 100) / 100;
-                            applyTypedRectSize(typedWidthInput, rounded.toFixed(2));
-                            setTypedLengthInput(rounded.toFixed(2));
-                          } else {
-                            setTypedLengthInput((computeRoomMetrics(selectedRoom, ppm).lengthM * mult).toFixed(2));
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.currentTarget.blur();
-                          }
-                        }}
-                        className="w-16 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded px-1.5 py-0.5 font-mono text-slate-950 dark:text-white"
-                      />
-                    </label>
-                    <div className="flex items-center gap-1">
-                      <span className="text-slate-600 dark:text-slate-400">Scale %:</span>
-                      <input
-                        type="number"
-                        min="5"
-                        step="5"
-                        value={typedScalePct}
-                        onFocus={() => {
-                          focusedDimFieldRef.current = 'scale-pct';
-                        }}
-                        onBlur={() => {
-                          focusedDimFieldRef.current = null;
-                        }}
-                        onChange={(e) => setTypedScalePct(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && applyTypedScalePct()}
-                        className="w-12 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-cyan-700 dark:text-cyan-300"
-                      />
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="flex items-center gap-1 text-slate-700 dark:text-slate-300">
+                        <span>W ({dimUnit}):</span>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={typedWidthInput}
+                          onFocus={() => {
+                            focusedDimFieldRef.current = 'rect-w';
+                          }}
+                          onChange={(e) => {
+                            const next = acceptTwoDecimalInput(e.target.value, typedWidthInput);
+                            if (next === null) return;
+                            setTypedWidthInput(next);
+                            applyTypedRectSize(next, typedLengthInput);
+                          }}
+                          onBlur={() => {
+                            focusedDimFieldRef.current = null;
+                            const ppm = activeSheet && activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
+                            const mult = dimUnit === 'ft' ? FEET_PER_METER : 1;
+                            const parsed = parseFloat(typedWidthInput);
+                            if (!isNaN(parsed) && parsed > 0) {
+                              const rounded = Math.round(parsed * 100) / 100;
+                              applyTypedRectSize(rounded.toFixed(2), typedLengthInput);
+                              setTypedWidthInput(rounded.toFixed(2));
+                            } else {
+                              setTypedWidthInput((computeRoomMetrics(selectedRoom, ppm).widthM * mult).toFixed(2));
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          className="w-16 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded px-1.5 py-0.5 font-mono text-slate-950 dark:text-white"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1 text-slate-700 dark:text-slate-300">
+                        <span>L ({dimUnit}):</span>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={typedLengthInput}
+                          onFocus={() => {
+                            focusedDimFieldRef.current = 'rect-l';
+                          }}
+                          onChange={(e) => {
+                            const next = acceptTwoDecimalInput(e.target.value, typedLengthInput);
+                            if (next === null) return;
+                            setTypedLengthInput(next);
+                            applyTypedRectSize(typedWidthInput, next);
+                          }}
+                          onBlur={() => {
+                            focusedDimFieldRef.current = null;
+                            const ppm = activeSheet && activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
+                            const mult = dimUnit === 'ft' ? FEET_PER_METER : 1;
+                            const parsed = parseFloat(typedLengthInput);
+                            if (!isNaN(parsed) && parsed > 0) {
+                              const rounded = Math.round(parsed * 100) / 100;
+                              applyTypedRectSize(typedWidthInput, rounded.toFixed(2));
+                              setTypedLengthInput(rounded.toFixed(2));
+                            } else {
+                              setTypedLengthInput((computeRoomMetrics(selectedRoom, ppm).lengthM * mult).toFixed(2));
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          className="w-16 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded px-1.5 py-0.5 font-mono text-slate-950 dark:text-white"
+                        />
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <span className="text-slate-600 dark:text-slate-400">Scale %:</span>
+                        <input
+                          type="number"
+                          min="5"
+                          step="5"
+                          value={typedScalePct}
+                          onFocus={() => {
+                            focusedDimFieldRef.current = 'scale-pct';
+                          }}
+                          onBlur={() => {
+                            focusedDimFieldRef.current = null;
+                          }}
+                          onChange={(e) => setTypedScalePct(e.target.value)}
+                          onKeyDown={(e) => e.key === 'Enter' && applyTypedScalePct()}
+                          className="w-12 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-cyan-700 dark:text-cyan-300"
+                        />
+                        <button
+                          type="button"
+                          onClick={applyTypedScalePct}
+                          className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700"
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Rectangle Facility Toggles: Subdivision (S), Extrude (E), & Sync Shared Edges */}
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={applyTypedScalePct}
-                        className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700"
+                        onClick={() =>
+                          setRectToolPanel((p) => (p === 'subdivide' ? 'none' : 'subdivide'))
+                        }
+                        className={`flex items-center gap-1 px-2 py-1 rounded border font-semibold transition-colors ${
+                          rectToolPanel === 'subdivide'
+                            ? 'bg-cyan-600 text-white border-cyan-500'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800'
+                        }`}
                       >
-                        Apply
+                        <Grid2x2 className="w-3 h-3" />
+                        <span>Subdivision</span>
+                        <kbd className="font-mono text-[9px] opacity-80">S</kbd>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRectToolPanel((p) => (p === 'extrude' ? 'none' : 'extrude'))
+                        }
+                        className={`flex items-center gap-1 px-2 py-1 rounded border font-semibold transition-colors ${
+                          rectToolPanel === 'extrude'
+                            ? 'bg-amber-600 text-white border-amber-500'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <ArrowUpFromLine className="w-3 h-3" />
+                        <span>Extrude</span>
+                        <kbd className="font-mono text-[9px] opacity-80">E</kbd>
+                      </button>
+
+                      <label
+                        className="ml-auto flex items-center gap-1 text-[10px] text-slate-600 dark:text-slate-400 cursor-pointer select-none"
+                        title="When dragging a side edge handle on a split room, slide the touching neighbor wall edge simultaneously"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={syncSharedEdges}
+                          onChange={(e) => setSyncSharedEdges(e.target.checked)}
+                          className="accent-cyan-600 rounded"
+                        />
+                        <span>Slide Shared Edges</span>
+                      </label>
                     </div>
+
+                    {/* Subdivision Facility Panel with Manual Divider Sliders */}
+                    {rectToolPanel === 'subdivide' && (
+                      <div className="p-2 rounded border border-cyan-300 dark:border-cyan-500/40 bg-cyan-50/70 dark:bg-slate-900 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="font-semibold text-cyan-900 dark:text-cyan-200">
+                            Subdivision (drag cyan handles to slide)
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {[
+                              { label: '2×1', c: 2, r: 1 },
+                              { label: '1×2', c: 1, r: 2 },
+                              { label: '2×2', c: 2, r: 2 },
+                              { label: '3×1', c: 3, r: 1 },
+                            ].map((preset) => (
+                              <button
+                                key={preset.label}
+                                type="button"
+                                onClick={() => {
+                                  updateSubdivideCols(preset.c);
+                                  updateSubdivideRows(preset.r);
+                                }}
+                                className={`px-1.5 py-0.5 rounded font-mono text-[10px] border ${
+                                  subdivideCols === preset.c && subdivideRows === preset.r
+                                    ? 'bg-cyan-600 text-white border-cyan-500'
+                                    : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="flex items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400">Cols:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={12}
+                              value={subdivideCols}
+                              onChange={(e) =>
+                                updateSubdivideCols(parseInt(e.target.value, 10) || 1)
+                              }
+                              className="w-11 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-center text-slate-950 dark:text-white"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400">Rows:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={12}
+                              value={subdivideRows}
+                              onChange={(e) =>
+                                updateSubdivideRows(parseInt(e.target.value, 10) || 1)
+                              }
+                              className="w-11 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-center text-slate-950 dark:text-white"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400">Gap ({dimUnit}):</span>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={subdivideGapInput}
+                              onChange={(e) => {
+                                const next = acceptTwoDecimalInput(e.target.value, subdivideGapInput);
+                                if (next !== null) setSubdivideGapInput(next);
+                              }}
+                              className="w-12 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-slate-950 dark:text-white"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => handleSubdivideRect(subdivideCols, subdivideRows)}
+                            className="ml-auto px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold"
+                          >
+                            Split ({subdivideCols * subdivideRows})
+                          </button>
+                        </div>
+
+                        {/* Manual Edge Divider Sliders */}
+                        {(subdivideColSplits.length > 0 || subdivideRowSplits.length > 0) && (
+                          <div className="pt-1.5 border-t border-cyan-200 dark:border-cyan-500/20 space-y-1.5">
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="text-cyan-900 dark:text-cyan-300 font-medium">
+                                Manual Edge Slide Positions
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  updateSubdivideCols(subdivideCols);
+                                  updateSubdivideRows(subdivideRows);
+                                }}
+                                className="text-cyan-700 dark:text-cyan-400 hover:underline"
+                              >
+                                Reset Equal
+                              </button>
+                            </div>
+                            <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
+                              {normalizeSplits(subdivideColSplits, subdivideCols).map((val, idx) => (
+                                <div key={`cs_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                  <span className="w-10 font-mono text-slate-600 dark:text-slate-400 shrink-0">
+                                    Col {idx + 1}
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={5}
+                                    max={95}
+                                    step={1}
+                                    value={Math.round(val * 100)}
+                                    onChange={(e) => {
+                                      const target = (parseFloat(e.target.value) || 50) / 100;
+                                      const cur = normalizeSplits(subdivideColSplits, subdivideCols, 0.05);
+                                      const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                      const high = idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                      cur[idx] = Math.max(low, Math.min(high, target));
+                                      const next = [...cur];
+                                      setSubdivideColSplits(next);
+                                      if (selectedRoom) {
+                                        persistRectSubdivision(selectedRoom.id, subdivideCols, subdivideRows, next, subdivideRowSplits);
+                                      }
+                                    }}
+                                    className="flex-1 accent-cyan-600 h-1.5"
+                                  />
+                                  <span className="w-9 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                    {Math.round(val * 100)}%
+                                  </span>
+                                </div>
+                              ))}
+                              {normalizeSplits(subdivideRowSplits, subdivideRows).map((val, idx) => (
+                                <div key={`rs_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                  <span className="w-10 font-mono text-slate-600 dark:text-slate-400 shrink-0">
+                                    Row {idx + 1}
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={5}
+                                    max={95}
+                                    step={1}
+                                    value={Math.round(val * 100)}
+                                    onChange={(e) => {
+                                      const target = (parseFloat(e.target.value) || 50) / 100;
+                                      const cur = normalizeSplits(subdivideRowSplits, subdivideRows, 0.05);
+                                      const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                      const high = idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                      cur[idx] = Math.max(low, Math.min(high, target));
+                                      const next = [...cur];
+                                      setSubdivideRowSplits(next);
+                                      if (selectedRoom) {
+                                        persistRectSubdivision(selectedRoom.id, subdivideCols, subdivideRows, subdivideColSplits, next);
+                                      }
+                                    }}
+                                    className="flex-1 accent-cyan-600 h-1.5"
+                                  />
+                                  <span className="w-9 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                    {Math.round(val * 100)}%
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Extrusion Facility Panel with Subdivided Section Selector */}
+                    {rectToolPanel === 'extrude' && (
+                      <div className="p-2 rounded border border-amber-300 dark:border-amber-500/40 bg-amber-50/70 dark:bg-slate-900 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="font-semibold text-amber-950 dark:text-amber-200">
+                            Extrude Section / Face (or drag yellow arrows)
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-slate-600 dark:text-slate-400 mr-1">Side:</span>
+                          {(['top', 'right', 'bottom', 'left'] as RectSide[]).map((side) => (
+                            <button
+                              key={side}
+                              type="button"
+                              onClick={() => handleSelectSideForExtrude(side)}
+                              className={`px-1.5 py-0.5 rounded capitalize text-[10px] border ${
+                                extrudeSide === side
+                                  ? 'bg-amber-600 text-white border-amber-500 font-semibold'
+                                  : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                              }`}
+                            >
+                              {side}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-slate-600 dark:text-slate-400 mr-1">Mode:</span>
+                          {(
+                            [
+                              { id: 'section', label: 'Subdivided Section' },
+                              { id: 'full', label: 'Full Face' },
+                              { id: 'start', label: 'Wing Start (L)' },
+                              { id: 'center', label: 'Center Bay (T)' },
+                              { id: 'end', label: 'Wing End (L)' },
+                            ] as { id: ActiveExtrudeProfile; label: string }[]
+                          ).map((prof) => (
+                            <button
+                              key={prof.id}
+                              type="button"
+                              onClick={() => setExtrudeProfile(prof.id)}
+                              className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                extrudeProfile === prof.id
+                                  ? 'bg-emerald-600 text-white border-emerald-500 font-semibold'
+                                  : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                              }`}
+                            >
+                              {prof.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {/* Subdivided Section Grid & Edge Segment Selector */}
+                        {extrudeProfile === 'section' && (() => {
+                          const sideSecCount =
+                            extrudeSide === 'top' || extrudeSide === 'bottom'
+                              ? subdivideCols
+                              : subdivideRows;
+                          const sideSplits =
+                            extrudeSide === 'top' || extrudeSide === 'bottom'
+                              ? subdivideColSplits
+                              : subdivideRowSplits;
+                          const sideBounds = buildSplitBounds(sideSplits, sideSecCount);
+                          const ppm = activeSheet && activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
+                          const mult = dimUnit === 'ft' ? FEET_PER_METER : 1;
+                          const sidePxLen =
+                            extrudeSide === 'top' || extrudeSide === 'bottom'
+                              ? selectedRoom.widthPx || 40
+                              : selectedRoom.heightPx || 40;
+                          const uBounds = buildSplitBounds(subdivideColSplits, subdivideCols);
+                          const vBounds = buildSplitBounds(subdivideRowSplits, subdivideRows);
+
+                          return (
+                            <div className="p-1.5 rounded border border-amber-200 dark:border-slate-700 bg-white/90 dark:bg-slate-950 space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                                <span className="font-medium text-slate-800 dark:text-slate-200">
+                                  Subdivide Grid &amp; Select Section
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <label className="flex items-center gap-1">
+                                    <span className="text-slate-500">C:</span>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={12}
+                                      value={subdivideCols}
+                                      onChange={(e) =>
+                                        updateSubdivideCols(parseInt(e.target.value, 10) || 1)
+                                      }
+                                      className="w-10 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-1 py-0 font-mono text-center"
+                                    />
+                                  </label>
+                                  <label className="flex items-center gap-1">
+                                    <span className="text-slate-500">R:</span>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={12}
+                                      value={subdivideRows}
+                                      onChange={(e) =>
+                                        updateSubdivideRows(parseInt(e.target.value, 10) || 1)
+                                      }
+                                      className="w-10 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-1 py-0 font-mono text-center"
+                                    />
+                                  </label>
+                                </div>
+                              </div>
+
+                              {/* Interactive 2D Section Picker proportional to manual splits */}
+                              <div className="flex items-start gap-2">
+                                <div
+                                  className="w-24 h-16 border border-slate-400 dark:border-slate-700 rounded overflow-hidden shrink-0 grid bg-slate-100 dark:bg-slate-900"
+                                  style={{
+                                    gridTemplateColumns: Array.from(
+                                      { length: subdivideCols },
+                                      (_, c) => `${((uBounds[c + 1] - uBounds[c]) * 100).toFixed(2)}%`
+                                    ).join(' '),
+                                    gridTemplateRows: Array.from(
+                                      { length: subdivideRows },
+                                      (_, r) => `${((vBounds[r + 1] - vBounds[r]) * 100).toFixed(2)}%`
+                                    ).join(' '),
+                                  }}
+                                  title="Click a subdivided section to target it for extrusion (Shift+Click to multi-select)"
+                                >
+                                  {Array.from({ length: subdivideRows }, (_, r) =>
+                                    Array.from({ length: subdivideCols }, (_, c) => {
+                                      const activeCell =
+                                        (extrudeSide === 'top' &&
+                                          r === 0 &&
+                                          extrudeSelectedSections.includes(c)) ||
+                                        (extrudeSide === 'bottom' &&
+                                          r === subdivideRows - 1 &&
+                                          extrudeSelectedSections.includes(c)) ||
+                                        (extrudeSide === 'left' &&
+                                          c === 0 &&
+                                          extrudeSelectedSections.includes(r)) ||
+                                        (extrudeSide === 'right' &&
+                                          c === subdivideCols - 1 &&
+                                          extrudeSelectedSections.includes(r));
+                                      return (
+                                        <button
+                                          key={`gcell_${r}_${c}`}
+                                          type="button"
+                                          onClick={(e) =>
+                                            handleSelectGridCellForExtrude(r, c, e.shiftKey)
+                                          }
+                                          className={`border border-slate-300/70 dark:border-slate-700/80 text-[8px] font-mono leading-none flex items-center justify-center transition-colors ${
+                                            activeCell
+                                              ? 'bg-amber-500 text-slate-950 font-bold'
+                                              : 'hover:bg-cyan-500/20 text-slate-600 dark:text-slate-400'
+                                          }`}
+                                        >
+                                          {r + 1},{c + 1}
+                                        </button>
+                                      );
+                                    })
+                                  )}
+                                </div>
+
+                                <div className="flex-1 min-w-0 space-y-1">
+                                  <div className="text-[10px] text-slate-600 dark:text-slate-400">
+                                    {extrudeSide} edge sections (Shift+Click multi):
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {Array.from({ length: sideSecCount }, (_, idx) => {
+                                      const spanDim =
+                                        (((sideBounds[idx + 1] - sideBounds[idx]) * sidePxLen) / ppm) *
+                                        mult;
+                                      const isSel = extrudeSelectedSections.includes(idx);
+                                      return (
+                                        <button
+                                          key={`esec_${idx}`}
+                                          type="button"
+                                          onClick={(e) =>
+                                            handleToggleExtrudeSection(idx, e.shiftKey)
+                                          }
+                                          className={`px-1.5 py-0.5 rounded font-mono text-[10px] border transition-colors ${
+                                            isSel
+                                              ? 'bg-amber-600 text-white border-amber-500 font-semibold'
+                                              : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:border-amber-400'
+                                          }`}
+                                        >
+                                          S{idx + 1} ({spanDim.toFixed(1)}
+                                          {dimUnit})
+                                        </button>
+                                      );
+                                    })}
+                                    {sideSecCount > 1 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExtrudeSelectedSections(
+                                            Array.from({ length: sideSecCount }, (_, i) => i)
+                                          )
+                                        }
+                                        className="px-1.5 py-0.5 rounded text-[10px] border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300"
+                                      >
+                                        All
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Slide divider slider for active side inside Extrude */}
+                              {sideSplits.length > 0 && (
+                                <div className="pt-1 border-t border-slate-200 dark:border-slate-800 space-y-1">
+                                  {normalizeSplits(sideSplits, sideSecCount, 0.05).map((val, idx) => (
+                                    <div key={`ex_sl_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                      <span className="w-12 font-mono text-cyan-700 dark:text-cyan-300 shrink-0">
+                                        Split {idx + 1}
+                                      </span>
+                                      <input
+                                        type="range"
+                                        min={5}
+                                        max={95}
+                                        step={1}
+                                        value={Math.round(val * 100)}
+                                        onChange={(e) => {
+                                          const target = (parseFloat(e.target.value) || 50) / 100;
+                                          const isCol = extrudeSide === 'top' || extrudeSide === 'bottom';
+                                          const cur = normalizeSplits(isCol ? subdivideColSplits : subdivideRowSplits, sideSecCount, 0.05);
+                                          const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                          const high = idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                          cur[idx] = Math.max(low, Math.min(high, target));
+                                          const next = [...cur];
+                                          if (isCol) {
+                                            setSubdivideColSplits(next);
+                                            if (selectedRoom) {
+                                              persistRectSubdivision(selectedRoom.id, subdivideCols, subdivideRows, next, subdivideRowSplits);
+                                            }
+                                          } else {
+                                            setSubdivideRowSplits(next);
+                                            if (selectedRoom) {
+                                              persistRectSubdivision(selectedRoom.id, subdivideCols, subdivideRows, subdivideColSplits, next);
+                                            }
+                                          }
+                                        }}
+                                        className="flex-1 accent-cyan-600 h-1.5"
+                                      />
+                                      <span className="w-9 text-right font-mono tabular-nums">
+                                        {Math.round(val * 100)}%
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {(extrudeProfile === 'start' ||
+                            extrudeProfile === 'center' ||
+                            extrudeProfile === 'end') && (
+                            <label className="flex items-center gap-1">
+                              <span className="text-slate-600 dark:text-slate-400">Span %:</span>
+                              <input
+                                type="number"
+                                min={15}
+                                max={90}
+                                step={5}
+                                value={extrudeSpanPct}
+                                onChange={(e) =>
+                                  setExtrudeSpanPct(Math.max(15, Math.min(90, parseInt(e.target.value, 10) || 50)))
+                                }
+                                className="w-12 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-slate-950 dark:text-white"
+                              />
+                            </label>
+                          )}
+                          <label className="flex items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400">Depth ({dimUnit}):</span>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={extrudeDepthInput}
+                              onChange={(e) => {
+                                const cleaned = e.target.value.trim();
+                                if (cleaned === '' || cleaned === '-' || /^-?\d*(\.\d{0,2})?$/.test(cleaned)) {
+                                  setExtrudeDepthInput(cleaned);
+                                }
+                              }}
+                              onKeyDown={(e) => e.key === 'Enter' && handleApplyNumericExtrude()}
+                              className="w-16 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-950 dark:text-white"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={handleApplyNumericExtrude}
+                            className="ml-auto px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+                          >
+                            Apply Extrude
+                          </button>
+                        </div>
+
+                        {/* Always show Col/Row subdivision sliders inside Extrude even in Full/Wing mode */}
+                        {extrudeProfile !== 'section' && (subdivideColSplits.length > 0 || subdivideRowSplits.length > 0) && (
+                          <div className="pt-1.5 border-t border-amber-200 dark:border-slate-800 space-y-1">
+                            <div className="text-[10px] font-medium text-cyan-800 dark:text-cyan-300">
+                              Subdivision Sliders ({subdivideCols}×{subdivideRows})
+                            </div>
+                            {normalizeSplits(subdivideColSplits, subdivideCols).map((val, idx) => (
+                              <div key={`ex_all_cs_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                <span className="w-10 font-mono text-slate-600 dark:text-slate-400 shrink-0">Col {idx + 1}</span>
+                                <input
+                                  type="range"
+                                  min={5}
+                                  max={95}
+                                  step={1}
+                                  value={Math.round(val * 100)}
+                                  onChange={(e) => {
+                                    const target = (parseFloat(e.target.value) || 50) / 100;
+                                    const cur = normalizeSplits(subdivideColSplits, subdivideCols, 0.05);
+                                    const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                    const high = idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                    cur[idx] = Math.max(low, Math.min(high, target));
+                                    const next = [...cur];
+                                    setSubdivideColSplits(next);
+                                    if (selectedRoom) persistRectSubdivision(selectedRoom.id, subdivideCols, subdivideRows, next, subdivideRowSplits);
+                                  }}
+                                  className="flex-1 accent-cyan-600 h-1.5"
+                                />
+                                <span className="w-9 text-right font-mono tabular-nums">{Math.round(val * 100)}%</span>
+                              </div>
+                            ))}
+                            {normalizeSplits(subdivideRowSplits, subdivideRows).map((val, idx) => (
+                              <div key={`ex_all_rs_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                <span className="w-10 font-mono text-slate-600 dark:text-slate-400 shrink-0">Row {idx + 1}</span>
+                                <input
+                                  type="range"
+                                  min={5}
+                                  max={95}
+                                  step={1}
+                                  value={Math.round(val * 100)}
+                                  onChange={(e) => {
+                                    const target = (parseFloat(e.target.value) || 50) / 100;
+                                    const cur = normalizeSplits(subdivideRowSplits, subdivideRows, 0.05);
+                                    const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                    const high = idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                    cur[idx] = Math.max(low, Math.min(high, target));
+                                    const next = [...cur];
+                                    setSubdivideRowSplits(next);
+                                    if (selectedRoom) persistRectSubdivision(selectedRoom.id, subdivideCols, subdivideRows, subdivideColSplits, next);
+                                  }}
+                                  className="flex-1 accent-cyan-600 h-1.5"
+                                />
+                                <span className="w-9 text-right font-mono tabular-nums">{Math.round(val * 100)}%</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Persistent Subdivision Sliders strip whenever a subdivided/extruded rectangle is selected */}
+                    {rectToolPanel === 'none' && Boolean(selectedRoom.subdivision) && (subdivideColSplits.length > 0 || subdivideRowSplits.length > 0) && (
+                      <div className="p-2 rounded border border-cyan-300/70 dark:border-cyan-500/30 bg-cyan-50/50 dark:bg-slate-900/80 space-y-1">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="font-semibold text-cyan-900 dark:text-cyan-200">
+                            Subdivision Sliders ({subdivideCols}×{subdivideRows})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              updateSubdivideCols(subdivideCols);
+                              updateSubdivideRows(subdivideRows);
+                            }}
+                            className="text-cyan-700 dark:text-cyan-400 hover:underline"
+                          >
+                            Reset Equal
+                          </button>
+                        </div>
+                        {normalizeSplits(subdivideColSplits, subdivideCols).map((val, idx) => (
+                          <div key={`pers_cs_${idx}`} className="flex items-center gap-2 text-[10px]">
+                            <span className="w-10 font-mono text-slate-600 dark:text-slate-400 shrink-0">Col {idx + 1}</span>
+                            <input
+                              type="range"
+                              min={5}
+                              max={95}
+                              step={1}
+                              value={Math.round(val * 100)}
+                              onChange={(e) => {
+                                const target = (parseFloat(e.target.value) || 50) / 100;
+                                const cur = normalizeSplits(subdivideColSplits, subdivideCols, 0.05);
+                                const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                const high = idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                cur[idx] = Math.max(low, Math.min(high, target));
+                                const next = [...cur];
+                                setSubdivideColSplits(next);
+                                persistRectSubdivision(selectedRoom.id, subdivideCols, subdivideRows, next, subdivideRowSplits);
+                              }}
+                              className="flex-1 accent-cyan-600 h-1.5"
+                            />
+                            <span className="w-9 text-right font-mono tabular-nums">{Math.round(val * 100)}%</span>
+                          </div>
+                        ))}
+                        {normalizeSplits(subdivideRowSplits, subdivideRows).map((val, idx) => (
+                          <div key={`pers_rs_${idx}`} className="flex items-center gap-2 text-[10px]">
+                            <span className="w-10 font-mono text-slate-600 dark:text-slate-400 shrink-0">Row {idx + 1}</span>
+                            <input
+                              type="range"
+                              min={5}
+                              max={95}
+                              step={1}
+                              value={Math.round(val * 100)}
+                              onChange={(e) => {
+                                const target = (parseFloat(e.target.value) || 50) / 100;
+                                const cur = normalizeSplits(subdivideRowSplits, subdivideRows, 0.05);
+                                const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                const high = idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                cur[idx] = Math.max(low, Math.min(high, target));
+                                const next = [...cur];
+                                setSubdivideRowSplits(next);
+                                persistRectSubdivision(selectedRoom.id, subdivideCols, subdivideRows, subdivideColSplits, next);
+                              }}
+                              className="flex-1 accent-cyan-600 h-1.5"
+                            />
+                            <span className="w-9 text-right font-mono tabular-nums">{Math.round(val * 100)}%</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
 
-                {/* Circle Typed Resize */}
+                {/* Circle Typed Resize + Subdivision Facility */}
                 {selectedRoom.shapeType === 'circle' && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <label className="flex items-center gap-1 text-slate-700 dark:text-slate-300">
-                      <span>Diameter ({dimUnit}):</span>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        value={typedDiaInput}
-                        onFocus={() => {
-                          focusedDimFieldRef.current = 'circle-d';
-                        }}
-                        onChange={(e) => {
-                          const next = acceptTwoDecimalInput(e.target.value, typedDiaInput);
-                          if (next === null) return;
-                          setTypedDiaInput(next);
-                          applyTypedCircleSize(next);
-                        }}
-                        onBlur={() => {
-                          focusedDimFieldRef.current = null;
-                          const ppm = activeSheet && activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
-                          const mult = dimUnit === 'ft' ? FEET_PER_METER : 1;
-                          const parsed = parseFloat(typedDiaInput);
-                          if (!isNaN(parsed) && parsed > 0) {
-                            const rounded = Math.round(parsed * 100) / 100;
-                            applyTypedCircleSize(rounded.toFixed(2));
-                            setTypedDiaInput(rounded.toFixed(2));
-                          } else {
-                            setTypedDiaInput((computeRoomMetrics(selectedRoom, ppm).diameterM * mult).toFixed(2));
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.currentTarget.blur();
-                          }
-                        }}
-                        className="w-16 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded px-1.5 py-0.5 font-mono text-slate-950 dark:text-white"
-                      />
-                    </label>
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="flex items-center gap-1 text-slate-700 dark:text-slate-300">
+                        <span>Diameter ({dimUnit}):</span>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={typedDiaInput}
+                          onFocus={() => {
+                            focusedDimFieldRef.current = 'circle-d';
+                          }}
+                          onChange={(e) => {
+                            const next = acceptTwoDecimalInput(e.target.value, typedDiaInput);
+                            if (next === null) return;
+                            setTypedDiaInput(next);
+                            applyTypedCircleSize(next);
+                          }}
+                          onBlur={() => {
+                            focusedDimFieldRef.current = null;
+                            const ppm = activeSheet && activeSheet.pixelsPerMeter > 0 ? activeSheet.pixelsPerMeter : 40;
+                            const mult = dimUnit === 'ft' ? FEET_PER_METER : 1;
+                            const parsed = parseFloat(typedDiaInput);
+                            if (!isNaN(parsed) && parsed > 0) {
+                              const rounded = Math.round(parsed * 100) / 100;
+                              applyTypedCircleSize(rounded.toFixed(2));
+                              setTypedDiaInput(rounded.toFixed(2));
+                            } else {
+                              setTypedDiaInput((computeRoomMetrics(selectedRoom, ppm).diameterM * mult).toFixed(2));
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          className="w-16 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded px-1.5 py-0.5 font-mono text-slate-950 dark:text-white"
+                        />
+                      </label>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRectToolPanel((p) => (p === 'subdivide' ? 'none' : 'subdivide'))
+                        }
+                        className={`flex items-center gap-1 px-2 py-1 rounded border font-semibold transition-colors ${
+                          rectToolPanel === 'subdivide'
+                            ? 'bg-cyan-600 text-white border-cyan-500'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Grid2x2 className="w-3 h-3" />
+                        <span>Subdivision</span>
+                        <kbd className="font-mono text-[9px] opacity-80">S</kbd>
+                      </button>
+                    </div>
+
+                    {(rectToolPanel === 'subdivide' || Boolean(selectedRoom.circleSubdivision)) && (
+                      <div className="p-2 rounded border border-cyan-300 dark:border-cyan-500/40 bg-cyan-50/70 dark:bg-slate-900 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="font-semibold text-cyan-900 dark:text-cyan-200">
+                            Subdivision — Circle (drag cyan rays &amp; rings)
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {[
+                              { label: '2 Wedges', s: 2, r: 1 },
+                              { label: '4 Quad', s: 4, r: 1 },
+                              { label: '6 Radial', s: 6, r: 1 },
+                              { label: '2×2 Rings', s: 2, r: 2 },
+                            ].map((preset) => (
+                              <button
+                                key={preset.label}
+                                type="button"
+                                onClick={() => {
+                                  const nextA = Array.from({ length: preset.s }, (_, i) => Number(((i * 360) / preset.s).toFixed(2)));
+                                  const nextR = Array.from({ length: Math.max(0, preset.r - 1) }, (_, i) => (i + 1) / preset.r);
+                                  setCircleSubSectors(preset.s);
+                                  setCircleSubRings(preset.r);
+                                  setCircleAngleSplitsDeg(nextA);
+                                  setCircleRingSplits(nextR);
+                                  persistCircleSubdivision(selectedRoom.id, preset.s, preset.r, nextA, nextR);
+                                }}
+                                className={`px-1.5 py-0.5 rounded font-mono text-[10px] border ${
+                                  circleSubSectors === preset.s && circleSubRings === preset.r
+                                    ? 'bg-cyan-600 text-white border-cyan-500'
+                                    : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="flex items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400">Sectors:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={16}
+                              value={circleSubSectors}
+                              onChange={(e) => updateCircleSectors(parseInt(e.target.value, 10) || 1)}
+                              className="w-11 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-center text-slate-950 dark:text-white"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400">Rings:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={4}
+                              value={circleSubRings}
+                              onChange={(e) => updateCircleRings(parseInt(e.target.value, 10) || 1)}
+                              className="w-11 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-center text-slate-950 dark:text-white"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400">Gap ({dimUnit}):</span>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={subdivideGapInput}
+                              onChange={(e) => {
+                                const next = acceptTwoDecimalInput(e.target.value, subdivideGapInput);
+                                if (next !== null) setSubdivideGapInput(next);
+                              }}
+                              className="w-12 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-slate-950 dark:text-white"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            disabled={circleSubSectors * circleSubRings <= 1}
+                            onClick={() => handleSubdivideSelectedShape()}
+                            className="ml-auto px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-45 text-white font-semibold"
+                          >
+                            Split ({circleSubSectors * circleSubRings})
+                          </button>
+                        </div>
+
+                        {(circleSubSectors > 1 || circleSubRings > 1) && (
+                          <div className="pt-1.5 border-t border-cyan-200 dark:border-cyan-500/20 space-y-1.5">
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="text-cyan-900 dark:text-cyan-300 font-medium">
+                                Manual Angle &amp; Ring Sliders
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextA = circleSubSectors > 1 ? Array.from({ length: circleSubSectors }, (_, i) => Number(((i * 360) / circleSubSectors).toFixed(2))) : [];
+                                  const nextR = Array.from({ length: Math.max(0, circleSubRings - 1) }, (_, i) => (i + 1) / circleSubRings);
+                                  setCircleAngleSplitsDeg(nextA);
+                                  setCircleRingSplits(nextR);
+                                  persistCircleSubdivision(selectedRoom.id, circleSubSectors, circleSubRings, nextA, nextR);
+                                }}
+                                className="text-cyan-700 dark:text-cyan-400 hover:underline"
+                              >
+                                Reset Equal
+                              </button>
+                            </div>
+                            <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                              {circleSubSectors > 1 &&
+                                normalizeAngleSplitsDeg(circleAngleSplitsDeg, circleSubSectors).map((deg, idx, arr) => {
+                                  const minSpan = Math.min(12, 300 / Math.max(2, arr.length));
+                                  const low = idx === 0 ? Math.max(0, arr[arr.length - 1] - 360 + minSpan) : arr[idx - 1] + minSpan;
+                                  const high = idx === arr.length - 1 ? Math.min(359, 360 + arr[0] - minSpan) : arr[idx + 1] - minSpan;
+                                  return (
+                                    <div key={`cang_sl_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                      <span className="w-11 font-mono text-slate-600 dark:text-slate-400 shrink-0">
+                                        Ray {idx + 1}
+                                      </span>
+                                      <input
+                                        type="range"
+                                        min={Math.ceil(low)}
+                                        max={Math.floor(high)}
+                                        step={1}
+                                        value={Math.round(deg)}
+                                        onChange={(e) => {
+                                          const target = parseFloat(e.target.value) || 0;
+                                          const next = [...arr];
+                                          next[idx] = Math.max(low, Math.min(high, target));
+                                          setCircleAngleSplitsDeg(next);
+                                          persistCircleSubdivision(selectedRoom.id, circleSubSectors, circleSubRings, next, circleRingSplits);
+                                        }}
+                                        className="flex-1 accent-cyan-600 h-1.5"
+                                      />
+                                      <span className="w-9 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                        {Math.round(deg)}°
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              {circleSubRings > 1 &&
+                                normalizeSplits(circleRingSplits, circleSubRings, 0.14).map((val, idx, arr) => (
+                                  <div key={`crng_sl_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                    <span className="w-11 font-mono text-slate-600 dark:text-slate-400 shrink-0">
+                                      Ring {idx + 1}
+                                    </span>
+                                    <input
+                                      type="range"
+                                      min={14}
+                                      max={86}
+                                      step={1}
+                                      value={Math.round(val * 100)}
+                                      onChange={(e) => {
+                                        const target = (parseFloat(e.target.value) || 50) / 100;
+                                        const cur = [...arr];
+                                        const low = idx === 0 ? 0.14 : cur[idx - 1] + 0.14;
+                                        const high = idx === cur.length - 1 ? 0.86 : cur[idx + 1] - 0.14;
+                                        cur[idx] = Math.max(low, Math.min(high, target));
+                                        setCircleRingSplits(cur);
+                                        persistCircleSubdivision(selectedRoom.id, circleSubSectors, circleSubRings, circleAngleSplitsDeg, cur);
+                                      }}
+                                      className="flex-1 accent-cyan-600 h-1.5"
+                                    />
+                                    <span className="w-9 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                      {Math.round(val * 100)}%
+                                    </span>
+                                  </div>
+                                ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -4070,6 +8269,410 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                         </div>
                       </div>
                     )}
+
+                    {/* Polygon Subdivision (S) & Extrude Shape (E) Facility Toggles */}
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRectToolPanel((p) => (p === 'subdivide' ? 'none' : 'subdivide'))
+                        }
+                        className={`flex items-center gap-1 px-2 py-1 rounded border font-semibold transition-colors ${
+                          rectToolPanel === 'subdivide'
+                            ? 'bg-cyan-600 text-white border-cyan-500'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Grid2x2 className="w-3 h-3" />
+                        <span>Subdivision</span>
+                        <kbd className="font-mono text-[9px] opacity-80">S</kbd>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRectToolPanel((p) => (p === 'extrude' ? 'none' : 'extrude'))
+                        }
+                        className={`flex items-center gap-1 px-2 py-1 rounded border font-semibold transition-colors ${
+                          rectToolPanel === 'extrude'
+                            ? 'bg-amber-600 text-white border-amber-500'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <ArrowUpFromLine className="w-3 h-3" />
+                        <span>Extrude Shape</span>
+                        <kbd className="font-mono text-[9px] opacity-80">E</kbd>
+                      </button>
+                    </div>
+
+                    {/* Polygon Grid Subdivision Panel + Persistent Sliders (visible in Subdivision mode or on any extruded subdivided polygon) */}
+                    {(rectToolPanel === 'subdivide' || Boolean(selectedRoom.subdivision)) && (
+                      <div className="p-2 rounded border border-cyan-300 dark:border-cyan-500/40 bg-cyan-50/70 dark:bg-slate-900 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="font-semibold text-cyan-900 dark:text-cyan-200">
+                            {rectToolPanel === 'subdivide'
+                              ? 'Subdivision — Polygon (drag cyan handles)'
+                              : `Subdivision Sliders (${subdivideCols}×${subdivideRows})`}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {[
+                              { label: '2×1', c: 2, r: 1 },
+                              { label: '1×2', c: 1, r: 2 },
+                              { label: '2×2', c: 2, r: 2 },
+                              { label: '3×1', c: 3, r: 1 },
+                            ].map((preset) => (
+                              <button
+                                key={`pgrid_${preset.label}`}
+                                type="button"
+                                onClick={() => {
+                                  updateSubdivideCols(preset.c);
+                                  updateSubdivideRows(preset.r);
+                                }}
+                                className={`px-1.5 py-0.5 rounded font-mono text-[10px] border ${
+                                  subdivideCols === preset.c && subdivideRows === preset.r
+                                    ? 'bg-cyan-600 text-white border-cyan-500'
+                                    : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="flex items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400">Cols:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={12}
+                              value={subdivideCols}
+                              onChange={(e) =>
+                                updateSubdivideCols(parseInt(e.target.value, 10) || 1)
+                              }
+                              className="w-11 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-center text-slate-950 dark:text-white"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400">Rows:</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={12}
+                              value={subdivideRows}
+                              onChange={(e) =>
+                                updateSubdivideRows(parseInt(e.target.value, 10) || 1)
+                              }
+                              className="w-11 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-center text-slate-950 dark:text-white"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400">Gap ({dimUnit}):</span>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={subdivideGapInput}
+                              onChange={(e) => {
+                                const next = acceptTwoDecimalInput(e.target.value, subdivideGapInput);
+                                if (next !== null) setSubdivideGapInput(next);
+                              }}
+                              className="w-12 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0.5 font-mono text-slate-950 dark:text-white"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            disabled={subdivideCols * subdivideRows <= 1}
+                            onClick={() => handleSubdivideSelectedShape(subdivideCols, subdivideRows)}
+                            className="ml-auto px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-45 text-white font-semibold"
+                          >
+                            Split ({subdivideCols * subdivideRows})
+                          </button>
+                        </div>
+
+                        {(subdivideColSplits.length > 0 || subdivideRowSplits.length > 0) && (
+                          <div className="pt-1.5 border-t border-cyan-200 dark:border-cyan-500/20 space-y-1">
+                            <div className="flex items-center justify-between text-[10px]">
+                              <span className="text-cyan-900 dark:text-cyan-300 font-medium">
+                                Grid Divider Sliders
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  updateSubdivideCols(subdivideCols);
+                                  updateSubdivideRows(subdivideRows);
+                                }}
+                                className="text-cyan-700 dark:text-cyan-400 hover:underline"
+                              >
+                                Reset Equal
+                              </button>
+                            </div>
+                            {normalizeSplits(subdivideColSplits, subdivideCols).map((val, idx) => (
+                              <div key={`pgrid_cs_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                <span className="w-10 font-mono text-slate-600 dark:text-slate-400 shrink-0">
+                                  Col {idx + 1}
+                                </span>
+                                <input
+                                  type="range"
+                                  min={5}
+                                  max={95}
+                                  step={1}
+                                  value={Math.round(val * 100)}
+                                  onChange={(e) => {
+                                    const target = (parseFloat(e.target.value) || 50) / 100;
+                                    const cur = normalizeSplits(subdivideColSplits, subdivideCols, 0.05);
+                                    const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                    const high = idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                    cur[idx] = Math.max(low, Math.min(high, target));
+                                    const next = [...cur];
+                                    setSubdivideColSplits(next);
+                                    persistRectSubdivision(selectedRoom.id, subdivideCols, subdivideRows, next, subdivideRowSplits);
+                                  }}
+                                  className="flex-1 accent-cyan-600 h-1.5"
+                                />
+                                <span className="w-9 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                  {Math.round(val * 100)}%
+                                </span>
+                              </div>
+                            ))}
+                            {normalizeSplits(subdivideRowSplits, subdivideRows).map((val, idx) => (
+                              <div key={`pgrid_rs_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                <span className="w-10 font-mono text-slate-600 dark:text-slate-400 shrink-0">
+                                  Row {idx + 1}
+                                </span>
+                                <input
+                                  type="range"
+                                  min={5}
+                                  max={95}
+                                  step={1}
+                                  value={Math.round(val * 100)}
+                                  onChange={(e) => {
+                                    const target = (parseFloat(e.target.value) || 50) / 100;
+                                    const cur = normalizeSplits(subdivideRowSplits, subdivideRows, 0.05);
+                                    const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                    const high = idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                    cur[idx] = Math.max(low, Math.min(high, target));
+                                    const next = [...cur];
+                                    setSubdivideRowSplits(next);
+                                    persistRectSubdivision(selectedRoom.id, subdivideCols, subdivideRows, subdivideColSplits, next);
+                                  }}
+                                  className="flex-1 accent-cyan-600 h-1.5"
+                                />
+                                <span className="w-9 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                  {Math.round(val * 100)}%
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Persistent Edge Section Subdivision Sliders when extruded or inside Extrude/Subdivide */}
+                    {rectToolPanel !== 'extrude' &&
+                      Boolean(selectedRoom.polySubdivision) &&
+                      selectedRoomPolygonEdges.length > 0 && (
+                        <div className="p-2 rounded border border-cyan-300/70 dark:border-cyan-500/30 bg-cyan-50/50 dark:bg-slate-900/80 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                            <span className="font-semibold text-cyan-900 dark:text-cyan-200">
+                              Edge E{((polyExtrudeEdgeIdx % selectedRoomPolygonEdges.length) + selectedRoomPolygonEdges.length) % selectedRoomPolygonEdges.length + 1} Subdivision Sliders
+                            </span>
+                            <label className="flex items-center gap-1">
+                              <span className="text-slate-600 dark:text-slate-400">Sections:</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={8}
+                                value={polyExtrudeSectionCount}
+                                onChange={(e) => updatePolyEdgeSections(parseInt(e.target.value, 10) || 1)}
+                                className="w-10 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0 font-mono text-center"
+                              />
+                            </label>
+                          </div>
+                          {polyExtrudeSectionCount > 1 &&
+                            normalizeSplits(polyExtrudeSplits, polyExtrudeSectionCount, 0.05).map(
+                              (val, idx) => (
+                                <div key={`psl_p_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                  <span className="w-12 font-mono text-cyan-700 dark:text-cyan-300 shrink-0">
+                                    Split {idx + 1}
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={5}
+                                    max={95}
+                                    step={1}
+                                    value={Math.round(val * 100)}
+                                    onChange={(e) => {
+                                      const target = (parseFloat(e.target.value) || 50) / 100;
+                                      const cur = normalizeSplits(polyExtrudeSplits, polyExtrudeSectionCount, 0.05);
+                                      const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                      const high = idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                      cur[idx] = Math.max(low, Math.min(high, target));
+                                      const next = [...cur];
+                                      setPolyExtrudeSplits(next);
+                                      persistPolySubdivision(selectedRoom.id, polyExtrudeEdgeIdx, polyExtrudeSectionCount, next);
+                                    }}
+                                    className="flex-1 accent-cyan-600 h-1.5"
+                                  />
+                                  <span className="w-9 text-right font-mono tabular-nums">
+                                    {Math.round(val * 100)}%
+                                  </span>
+                                </div>
+                              )
+                            )}
+                        </div>
+                      )}
+
+                    {rectToolPanel === 'extrude' && selectedRoomPolygonEdges.length > 0 && (() => {
+                      const activeEdge =
+                        selectedRoomPolygonEdges.find((e) => e.index === polyExtrudeEdgeIdx) ||
+                        selectedRoomPolygonEdges[0];
+                      const pBounds = buildSplitBounds(polyExtrudeSplits, polyExtrudeSectionCount);
+                      const mult = dimUnit === 'ft' ? FEET_PER_METER : 1;
+
+                      return (
+                        <div className="p-2 rounded border border-amber-300 dark:border-amber-500/40 bg-amber-50/70 dark:bg-slate-900 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <span className="font-semibold text-amber-950 dark:text-amber-200">
+                              Polygon Edge Section Extrude
+                            </span>
+                            <label className="flex items-center gap-1 text-[10px]">
+                              <span className="text-slate-600 dark:text-slate-400">Sections:</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={8}
+                                value={polyExtrudeSectionCount}
+                                onChange={(e) =>
+                                  updatePolyEdgeSections(parseInt(e.target.value, 10) || 1)
+                                }
+                                className="w-10 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1 py-0 font-mono text-center"
+                              />
+                            </label>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400 mr-1">Edge:</span>
+                              {selectedRoomPolygonEdges.map((ed) => (
+                              <button
+                                key={`pe_btn_${ed.index}`}
+                                type="button"
+                                onClick={() => selectPolySubdivisionEdge(ed.index)}
+                                className={`px-1.5 py-0.5 rounded font-mono text-[10px] border ${
+                                  activeEdge.index === ed.index
+                                    ? 'bg-amber-600 text-white border-amber-500 font-semibold'
+                                    : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                                }`}
+                              >
+                                E{ed.index + 1}
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-slate-600 dark:text-slate-400 mr-1">Section:</span>
+                            {Array.from({ length: polyExtrudeSectionCount }, (_, idx) => {
+                              const secLen =
+                                activeEdge.lengthM * (pBounds[idx + 1] - pBounds[idx]) * mult;
+                              const isSel = polyExtrudeSelectedSections.includes(idx);
+                              return (
+                                <button
+                                  key={`psec_${idx}`}
+                                  type="button"
+                                  onClick={(e) => {
+                                    setPolyExtrudeSelectedSections((prev) => {
+                                      if (!e.shiftKey) return [idx];
+                                      if (prev.includes(idx)) {
+                                        return prev.length > 1
+                                          ? prev.filter((i) => i !== idx)
+                                          : prev;
+                                      }
+                                      return [...prev, idx].sort((a, b) => a - b);
+                                    });
+                                  }}
+                                  className={`px-1.5 py-0.5 rounded font-mono text-[10px] border ${
+                                    isSel
+                                      ? 'bg-emerald-600 text-white border-emerald-500 font-semibold'
+                                      : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                                  }`}
+                                >
+                                  S{idx + 1} ({secLen.toFixed(1)}
+                                  {dimUnit})
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {polyExtrudeSectionCount > 1 && (
+                            <div className="space-y-1 pt-1 border-t border-amber-200 dark:border-slate-800">
+                              {normalizeSplits(polyExtrudeSplits, polyExtrudeSectionCount, 0.05).map(
+                                (val, idx) => (
+                                  <div key={`psl_${idx}`} className="flex items-center gap-2 text-[10px]">
+                                    <span className="w-12 font-mono text-cyan-700 dark:text-cyan-300 shrink-0">
+                                      Split {idx + 1}
+                                    </span>
+                                    <input
+                                      type="range"
+                                      min={5}
+                                      max={95}
+                                      step={1}
+                                      value={Math.round(val * 100)}
+                                      onChange={(e) => {
+                                        const target = (parseFloat(e.target.value) || 50) / 100;
+                                        const cur = normalizeSplits(polyExtrudeSplits, polyExtrudeSectionCount, 0.05);
+                                        const low = idx === 0 ? 0.05 : cur[idx - 1] + 0.05;
+                                        const high =
+                                          idx === cur.length - 1 ? 0.95 : cur[idx + 1] - 0.05;
+                                        cur[idx] = Math.max(low, Math.min(high, target));
+                                        const next = [...cur];
+                                        setPolyExtrudeSplits(next);
+                                        if (selectedRoom) {
+                                          persistPolySubdivision(selectedRoom.id, polyExtrudeEdgeIdx, polyExtrudeSectionCount, next);
+                                        }
+                                      }}
+                                      className="flex-1 accent-cyan-600 h-1.5"
+                                    />
+                                    <span className="w-9 text-right font-mono tabular-nums">
+                                      {Math.round(val * 100)}%
+                                    </span>
+                                  </div>
+                                )
+                              )}
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label className="flex items-center gap-1">
+                              <span className="text-slate-600 dark:text-slate-400">Depth ({dimUnit}):</span>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                value={extrudeDepthInput}
+                                onChange={(e) => {
+                                  const cleaned = e.target.value.trim();
+                                  if (
+                                    cleaned === '' ||
+                                    cleaned === '-' ||
+                                    /^-?\d*(\.\d{0,2})?$/.test(cleaned)
+                                  ) {
+                                    setExtrudeDepthInput(cleaned);
+                                  }
+                                }}
+                                onKeyDown={(e) => e.key === 'Enter' && handleApplyNumericExtrude()}
+                                className="w-16 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-950 dark:text-white"
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              onClick={handleApplyNumericExtrude}
+                              className="ml-auto px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+                            >
+                              Apply Extrude
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 
@@ -4159,7 +8762,7 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
                     {tableEntries.map(({ room, metrics }, idx) => {
                       const isHovered = hoveredRoomId === room.id;
-                      const isSelected = selectedRoomId === room.id;
+                      const isSelected = selectedRoomIds.includes(room.id);
                       return (
                         <tr
                           key={room.id}
@@ -4170,17 +8773,27 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                           onMouseLeave={() =>
                             setHoveredRoomId((cur) => (cur === room.id ? null : cur))
                           }
-                          onClick={() => setSelectedRoomId(room.id)}
+                          onClick={(e) =>
+                            toggleRoomSelection(room.id, e.shiftKey || e.ctrlKey || e.metaKey)
+                          }
                           className={`transition-colors cursor-pointer ${
                             isHovered
                               ? 'bg-emerald-50 dark:bg-emerald-500/20 ring-1 ring-inset ring-emerald-500/60 dark:ring-emerald-400/60'
                               : isSelected
-                              ? 'bg-cyan-50 dark:bg-cyan-950/35'
+                              ? 'bg-amber-50/80 dark:bg-amber-950/30'
                               : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
                           }`}
                         >
                           <td className="py-1.5 px-2 text-center align-middle">
                             <div className="flex flex-col items-center gap-0.5">
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={() => toggleRoomSelection(room.id, true)}
+                                title="Select / Multi-select shape for Merge (M)"
+                                className="w-3 h-3 accent-amber-500 cursor-pointer"
+                              />
                               <span
                                 className="w-2.5 h-2.5 rounded-xs"
                                 style={{ backgroundColor: room.color }}
@@ -4199,7 +8812,7 @@ export const FloorPlanMapper: React.FC<FloorPlanMapperProps> = ({
                               value={room.roomName}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setSelectedRoomId(room.id);
+                                toggleRoomSelection(room.id, e.shiftKey || e.ctrlKey || e.metaKey);
                               }}
                               onChange={(e) =>
                                 handleUpdateRoom(room.id, { roomName: e.target.value })

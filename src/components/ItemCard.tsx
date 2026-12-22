@@ -13,7 +13,8 @@ import {
   AlertTriangle,
   Calculator,
   PlusCircle,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Scale,
 } from 'lucide-react';
 import { DSRMasterItem, DSRVariantItem } from '../types';
 import { formatRateINR } from '../utils/formatters';
@@ -31,6 +32,8 @@ interface ItemCardProps {
   onAddAllVariantsToEstimate?: (item: DSRMasterItem) => void;
   onTagClick: (tag: string) => void;
   onViewPdfPage?: (page: number) => void;
+  compareKeys?: Set<string>;
+  onToggleCompare?: (item: DSRMasterItem, variant?: DSRVariantItem) => void;
 }
 
 export const ItemCard: React.FC<ItemCardProps> = ({
@@ -46,6 +49,8 @@ export const ItemCard: React.FC<ItemCardProps> = ({
   onAddAllVariantsToEstimate,
   onTagClick,
   onViewPdfPage,
+  compareKeys,
+  onToggleCompare,
 }) => {
   const [copied, setCopied] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
@@ -92,12 +97,15 @@ export const ItemCard: React.FC<ItemCardProps> = ({
 
   const hasVariants = item.variants && item.variants.length > 0;
   const activeVariants = hasVariants ? item.variants.filter(v => !v.isDeleted) : [];
+  const isItemCompared = compareKeys?.has(item.id) ?? false;
 
   return (
     <div
       className={`dsr-card border rounded-xl transition-all relative overflow-hidden ${
         isDeleted
           ? 'bg-rose-50 dark:bg-rose-950/20 border-rose-300 dark:border-rose-900/40 opacity-80'
+          : isItemCompared
+          ? 'bg-white dark:bg-slate-900/95 border-cyan-500 dark:border-cyan-400/80 ring-1 ring-cyan-400/40 shadow-sm'
           : isModified
           ? 'bg-white dark:bg-slate-900/90 border-amber-400 dark:border-amber-500/40 hover:border-amber-500 dark:hover:border-amber-500/60 shadow-xs'
           : isNew
@@ -176,6 +184,23 @@ export const ItemCard: React.FC<ItemCardProps> = ({
             >
               {copied ? <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
             </button>
+
+            {/* Compare Master Item Button */}
+            {onToggleCompare && !isDeleted && (
+              <button
+                type="button"
+                onClick={() => onToggleCompare(item)}
+                className={`px-2.5 py-1 text-xs font-semibold border rounded-lg flex items-center gap-1.5 transition-colors ${
+                  isItemCompared
+                    ? 'bg-cyan-600 text-white border-cyan-600 dark:bg-cyan-500 dark:text-slate-950 dark:border-cyan-400'
+                    : 'text-cyan-800 dark:text-cyan-300 bg-cyan-50/70 hover:bg-cyan-100 dark:bg-cyan-950/30 dark:hover:bg-cyan-900/40 border-cyan-300 dark:border-cyan-700/60'
+                }`}
+                title={isItemCompared ? 'Remove item from DSR 2025 comparison' : 'Select item to compare specs'}
+              >
+                {isItemCompared ? <Check className="w-3 h-3" /> : <Scale className="w-3 h-3" />}
+                <span>{isItemCompared ? 'Selected' : 'Compare'}</span>
+              </button>
+            )}
 
             {/* Edit Master Item Button */}
             <button
@@ -284,6 +309,26 @@ export const ItemCard: React.FC<ItemCardProps> = ({
                         </td>
                         <td className="py-2 px-3 text-right">
                           <div className="flex items-center justify-end gap-1">
+                            {/* Compare Specific Variant */}
+                            {onToggleCompare && !isVarDeleted && (() => {
+                              const vKey = `${item.id}::${v.code}`;
+                              const isVarCompared = compareKeys?.has(vKey) ?? false;
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleCompare(item, v)}
+                                  className={`p-1 rounded border transition-colors ${
+                                    isVarCompared
+                                      ? 'bg-cyan-600 text-white border-cyan-600 dark:bg-cyan-500 dark:text-slate-950 dark:border-cyan-400'
+                                      : 'text-cyan-700 dark:text-cyan-400 border-transparent hover:border-cyan-400/50 hover:bg-cyan-50 dark:hover:bg-cyan-950/40'
+                                  }`}
+                                  title={isVarCompared ? `Remove ${v.code} from comparison` : `Compare variant ${v.code}`}
+                                >
+                                  {isVarCompared ? <Check className="w-3 h-3" /> : <Scale className="w-3 h-3" />}
+                                </button>
+                              );
+                            })()}
+
                             {/* Add to BOQ Estimate */}
                             {!isVarDeleted && (
                               <button
