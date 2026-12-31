@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type { FloorPlanLevel } from '../types/floorplan';
+import { getFloorOrderRank, getLightFloorAccent } from '../../utils/floorTheme';
 
 const FLOOR_PRESETS = [
   'Basement',
@@ -121,10 +122,18 @@ export const FloorTabsBar: React.FC<FloorTabsBarProps> = ({
         </span>
 
         <div role="tablist" aria-label="Building floors" className="flex items-center gap-1">
-          {floors.map((floor) => {
+          {[...floors]
+            .sort((a, b) => {
+              const ra = getFloorOrderRank(a.name);
+              const rb = getFloorOrderRank(b.name);
+              if (ra !== rb) return ra - rb;
+              return a.name.localeCompare(b.name);
+            })
+            .map((floor) => {
             const isActive = floor.id === activeFloorId;
             const isRenaming = renamingId === floor.id;
             const hvacTaggedCount = Object.keys(floor.roomHvacTags ?? {}).length;
+            const floorAccent = getLightFloorAccent(floor.name);
 
             if (isRenaming) {
               return (
@@ -189,10 +198,14 @@ export const FloorTabsBar: React.FC<FloorTabsBarProps> = ({
                 } (double-click to rename)`}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   isActive
-                    ? 'bg-white border-slate-300 text-slate-900 font-semibold shadow-2xs'
-                    : 'bg-transparent border-transparent text-slate-600 hover:text-slate-900 hover:bg-white/70'
+                    ? `${floorAccent.tabActive} font-semibold shadow-2xs`
+                    : floorAccent.tabInactive
                 }`}
               >
+                <span
+                  aria-hidden="true"
+                  className={`w-2 h-2 rounded-full shrink-0 ${floorAccent.swatch}`}
+                />
                 {floor.id === referenceFloorId && (
                   <Anchor
                     data-testid={`floor-ref-icon-${floor.id}`}
@@ -202,7 +215,11 @@ export const FloorTabsBar: React.FC<FloorTabsBarProps> = ({
                 )}
                 <span>{floor.name}</span>
                 {floor.walls.length > 0 && (
-                  <span className="text-[10px] font-mono tabular-nums text-slate-400">
+                  <span
+                    className={`text-[10px] font-mono tabular-nums ${
+                      isActive ? floorAccent.bannerMeta : 'text-slate-400'
+                    }`}
+                  >
                     {floor.walls.length}w
                   </span>
                 )}
@@ -342,18 +359,25 @@ export const FloorTabsBar: React.FC<FloorTabsBarProps> = ({
               Quick Add Floor Level
             </div>
             <div className="grid grid-cols-2 gap-1">
-              {FLOOR_PRESETS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  data-testid={`floor-preset-${preset.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
-                  onClick={() => handleAddPreset(preset)}
-                  data-tooltip={`Create a new ${preset} level`}
-                  className="px-2 py-1 text-left text-[11px] font-medium text-slate-700 bg-slate-50 hover:bg-blue-50 hover:text-blue-800 border border-slate-200 hover:border-blue-200 rounded transition-colors cursor-pointer truncate"
-                >
-                  {preset}
-                </button>
-              ))}
+              {FLOOR_PRESETS.map((preset) => {
+                const presetAccent = getLightFloorAccent(preset);
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    data-testid={`floor-preset-${preset.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+                    onClick={() => handleAddPreset(preset)}
+                    data-tooltip={`Create a new ${preset} level`}
+                    className="flex items-center gap-1.5 px-2 py-1 text-left text-[11px] font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 hover:border-slate-300 rounded transition-colors cursor-pointer truncate"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`w-2 h-2 rounded-full shrink-0 ${presetAccent.swatch}`}
+                    />
+                    <span className="truncate">{preset}</span>
+                  </button>
+                );
+              })}
             </div>
             <form onSubmit={handleAddCustom} className="pt-1 border-t border-slate-100 flex gap-1">
               <input

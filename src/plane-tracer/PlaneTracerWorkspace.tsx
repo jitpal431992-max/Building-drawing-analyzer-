@@ -12,8 +12,9 @@ import {
 import { DraftingCanvas } from './components/DraftingCanvas';
 import { ExportModal } from './components/ExportModal';
 import { FloorTabsBar } from './components/FloorTabsBar';
-import { InspectorPanel } from './components/InspectorPanel';
+import { InspectorPanel, type FloorRoomScheduleGroup } from './components/InspectorPanel';
 import { ToolRail } from './components/ToolRail';
+import { getFloorOrderRank } from '../utils/floorTheme';
 import { ButtonTooltipLayer } from './components/TooltipHelper';
 import { TopBar, type InventorySyncMode } from './components/TopBar';
 import {
@@ -847,30 +848,79 @@ export function PlaneTracerWorkspace({
     [roomScheduleRows]
   );
 
+  // Real-time floor-wise Room Schedule groups ordered in standard building sequence
+  const floorScheduleGroups = useMemo<FloorRoomScheduleGroup[]>(() => {
+    const groups = liveFloors.map((fl) => {
+      if (fl.id === activeFloorId) {
+        return {
+          floorId: fl.id,
+          floorName: fl.name,
+          unit: fl.calibration.unit,
+          isActive: true,
+          isReference: fl.id === referenceFloor.id,
+          rows: roomScheduleRows,
+          summary: scheduleSummary,
+          totalAreaSqM: totalRoomAreaSqM,
+        };
+      }
+      const flDetectedRooms = detectClosedRooms(fl.walls, fl.calibration.pxPerMeter);
+      const flRows = buildRoomScheduleRows(
+        flDetectedRooms,
+        fl.labels,
+        fl.calibration.unit,
+        fl.drawingTextHints,
+        fl.areaMeasurements,
+        fl.calibration.pxPerMeter,
+        fl.walls,
+        fl.openings,
+        northAngleDeg,
+        fl.roomHvacTags
+      );
+      const flSummary = computeScheduleSummary(
+        fl.walls,
+        fl.openings,
+        flDetectedRooms,
+        fl.calibration.pxPerMeter,
+        northAngleDeg
+      );
+      const flTotalAreaSqM = flRows.reduce((sum, r) => sum + r.areaMetersSq, 0);
+      return {
+        floorId: fl.id,
+        floorName: fl.name,
+        unit: fl.calibration.unit,
+        isActive: false,
+        isReference: fl.id === referenceFloor.id,
+        rows: flRows,
+        summary: flSummary,
+        totalAreaSqM: flTotalAreaSqM,
+      };
+    });
+
+    return groups.sort((a, b) => {
+      const ra = getFloorOrderRank(a.floorName);
+      const rb = getFloorOrderRank(b.floorName);
+      if (ra !== rb) return ra - rb;
+      return a.floorName.localeCompare(b.floorName);
+    });
+  }, [
+    liveFloors,
+    activeFloorId,
+    referenceFloor.id,
+    roomScheduleRows,
+    scheduleSummary,
+    totalRoomAreaSqM,
+    northAngleDeg,
+  ]);
+
   // Collect every labeled room & its exact calculated area across ALL floors for Inventory sync
   const allFloorsMappedRooms = useMemo<SyncedFloorPlanRoom[]>(() => {
     const out: SyncedFloorPlanRoom[] = [];
-    for (const fl of liveFloors) {
-      const flRows =
-        fl.id === activeFloorId
-          ? roomScheduleRows
-          : buildRoomScheduleRows(
-              detectClosedRooms(fl.walls, fl.calibration.pxPerMeter),
-              fl.labels,
-              fl.calibration.unit,
-              fl.drawingTextHints,
-              fl.areaMeasurements,
-              fl.calibration.pxPerMeter,
-              fl.walls,
-              fl.openings,
-              northAngleDeg,
-              fl.roomHvacTags
-            );
-      for (const r of flRows) {
+    for (const grp of floorScheduleGroups) {
+      for (const r of grp.rows) {
         const sqm = Number(Math.max(0, r.areaMetersSq).toFixed(2));
         const sqft = Number((Math.max(0, r.areaMetersSq) * SQFT_PER_SQM).toFixed(1));
         out.push({
-          floor: fl.name,
+          floor: grp.floorName,
           roomName: r.label.trim() || 'Unnamed Room',
           sqmt: sqm,
           sqft,
@@ -879,7 +929,7 @@ export function PlaneTracerWorkspace({
       }
     }
     return out;
-  }, [liveFloors, activeFloorId, roomScheduleRows, northAngleDeg]);
+  }, [floorScheduleGroups]);
 
   const totalAllFloorsAreaSqM = useMemo(
     () => allFloorsMappedRooms.reduce((sum, r) => sum + r.sqmt, 0),
@@ -2569,6 +2619,35 @@ export function PlaneTracerWorkspace({
     [calibration.pxPerMeter, detectedRooms, roomHvacTags, showNotice, walls]
   );
 
+  const handleSetRoomHvacOnFloor = useCallback(
+    (floorId: string, roomId: string, value: boolean | undefined) => {
+      if (floorId === activeFloorId) {
+        handleSetRoomHvac(roomId, value);
+        return;
+      }
+      setFloors((prev) =>
+        prev.map((fl) => {
+          if (fl.id !== floorId) return fl;
+          const nextTags = { ...(fl.roomHvacTags ?? {}) };
+          if (value === undefined) {
+            delete nextTags[roomId];
+          } else {
+            nextTags[roomId] = value;
+          }
+          return { ...fl, roomHvacTags: nextTags };
+        })
+      );
+      showNotice(
+        value === undefined
+          ? 'Cleared HVAC tag'
+          : value
+          ? 'Marked HVAC: Yes'
+          : 'Marked HVAC: No'
+      );
+    },
+    [activeFloorId, handleSetRoomHvac, showNotice]
+  );
+
   const handleClearAll = () => {
     if (
       walls.length === 0 &&
@@ -3363,6 +3442,7 @@ export function PlaneTracerWorkspace({
           onUpdateAreaMeasurement={handleUpdateAreaMeasurement}
           onDeleteAreaMeasurement={handleDeleteAreaMeasurement}
           roomScheduleRows={roomScheduleRows}
+          floorScheduleGroups={floorScheduleGroups}
           scheduleSummary={scheduleSummary}
           totalRoomAreaSqM={totalRoomAreaSqM}
           hoveredRoomId={hoveredRoomId}
@@ -3378,6 +3458,7 @@ export function PlaneTracerWorkspace({
           referencePxPerMeter={referenceFloor.calibration.pxPerMeter}
           roomHvacTags={roomHvacTags}
           onSetRoomHvac={handleSetRoomHvac}
+          onSetRoomHvacOnFloor={handleSetRoomHvacOnFloor}
           partitionHvacSpans={partitionHvacSpans}
           structuralGrid={structuralGrid}
           onAutoGenerateStructuralGrid={handleAutoGenerateStructuralGrid}

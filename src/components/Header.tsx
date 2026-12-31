@@ -84,7 +84,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#0c1017]/95 backdrop-blur border-b border-slate-300 dark:border-slate-800 text-slate-900 dark:text-slate-100 no-print transition-colors duration-150">
-      <div className="w-[96%] sm:w-[92%] lg:w-[80%] mx-auto px-2 sm:px-3">
+      <div className="w-full px-3 sm:px-4">
         {/* Band 1: Ultra-compact Brand + Utility Actions (h-10) */}
         <div className="flex items-center justify-between h-10 gap-3 border-b border-slate-200 dark:border-slate-800/70">
           <button

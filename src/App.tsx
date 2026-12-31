@@ -1116,12 +1116,12 @@ export default function App() {
         onToggleTheme={toggleTheme}
       />
 
-      {/* Main Container (Full viewport width for Floor Plan CAD tracer; 80% centered on data/schedule pages) */}
+      {/* Main Container (Edge-to-edge for Floor Plan CAD tracer; full width with compact padding on all other pages) */}
       <main
         className={
           currentView === 'floor-plan'
             ? 'flex-1 w-full p-0 min-h-0'
-            : 'flex-1 w-[96%] sm:w-[92%] lg:w-[80%] mx-auto px-2 sm:px-3 py-2.5 sm:py-3'
+            : 'flex-1 w-full px-3 sm:px-4 py-2.5 sm:py-3'
         }
       >
         <Suspense fallback={<ViewFallback />}>

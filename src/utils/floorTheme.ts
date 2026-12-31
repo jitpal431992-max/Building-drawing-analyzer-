@@ -366,6 +366,44 @@ const FLOOR_INDEX_MAP = new Map<string, number>(
   FLOOR_OPTIONS.map((f, idx) => [f.toLowerCase(), idx])
 );
 
+const FLOOR_ALIAS_TO_INDEX: Record<string, number> = {
+  'basement': FLOOR_INDEX_MAP.get('basement-1') ?? 1,
+  'b1': FLOOR_INDEX_MAP.get('basement-1') ?? 1,
+  'b2': FLOOR_INDEX_MAP.get('basement-2') ?? 0,
+  'stilt': FLOOR_INDEX_MAP.get('stilt / parking') ?? 2,
+  'parking': FLOOR_INDEX_MAP.get('stilt / parking') ?? 2,
+  'stilt floor': FLOOR_INDEX_MAP.get('stilt / parking') ?? 2,
+  'ground': FLOOR_INDEX_MAP.get('ground floor') ?? 3,
+  'gf': FLOOR_INDEX_MAP.get('ground floor') ?? 3,
+  'first floor': FLOOR_INDEX_MAP.get('1st floor') ?? 4,
+  'second floor': FLOOR_INDEX_MAP.get('2nd floor') ?? 5,
+  'third floor': FLOOR_INDEX_MAP.get('3rd floor') ?? 6,
+  'fourth floor': FLOOR_INDEX_MAP.get('4th floor') ?? 7,
+  'fifth floor': FLOOR_INDEX_MAP.get('5th floor') ?? 8,
+  'sixth floor': FLOOR_INDEX_MAP.get('6th floor') ?? 9,
+  'seventh floor': FLOOR_INDEX_MAP.get('7th floor') ?? 10,
+  'eighth floor': FLOOR_INDEX_MAP.get('8th floor') ?? 11,
+  'ninth floor': FLOOR_INDEX_MAP.get('9th floor') ?? 12,
+  'tenth floor': FLOOR_INDEX_MAP.get('10th floor') ?? 13,
+  'roof / terrace': FLOOR_INDEX_MAP.get('terrace / roof') ?? 14,
+  'roof': FLOOR_INDEX_MAP.get('terrace / roof') ?? 14,
+  'terrace': FLOOR_INDEX_MAP.get('terrace / roof') ?? 14,
+};
+
+function resolveStandardFloorIndex(floorName?: string): number | undefined {
+  const normalized = (floorName || 'Ground Floor').trim().toLowerCase();
+  const exact = FLOOR_INDEX_MAP.get(normalized);
+  if (exact !== undefined) return exact;
+  if (FLOOR_ALIAS_TO_INDEX[normalized] !== undefined) {
+    return FLOOR_ALIAS_TO_INDEX[normalized];
+  }
+  // Support numbered duplicates like "1st Floor 2" or "Basement 2"
+  const base = normalized.replace(/\s+\d+$/, '');
+  if (FLOOR_INDEX_MAP.has(base)) return FLOOR_INDEX_MAP.get(base);
+  if (FLOOR_ALIAS_TO_INDEX[base] !== undefined) return FLOOR_ALIAS_TO_INDEX[base];
+  return undefined;
+}
+
 function hashString(str: string): number {
   let h = 0;
   for (let i = 0; i < str.length; i++) {
@@ -379,11 +417,27 @@ function hashString(str: string): number {
  */
 export function getFloorColorTheme(floorName?: string): FloorColorTheme {
   const normalized = (floorName || 'Ground Floor').trim().toLowerCase();
-  const knownIdx = FLOOR_INDEX_MAP.get(normalized);
+  const knownIdx = resolveStandardFloorIndex(normalized);
   if (knownIdx !== undefined) {
     return FLOOR_PALETTE[knownIdx % FLOOR_PALETTE.length];
   }
   return FLOOR_PALETTE[hashString(normalized) % FLOOR_PALETTE.length];
+}
+
+/**
+ * Returns the canonical building order rank for a floor name.
+ * Standard floors sit in 0..FLOOR_OPTIONS.length-1; Mezzanine sits between Ground and 1st Floor.
+ */
+export function getFloorOrderRank(floorName?: string): number {
+  const normalized = (floorName || 'Ground Floor').trim().toLowerCase();
+  if (normalized === 'mezzanine' || normalized.startsWith('mezzanine ')) {
+    return (FLOOR_INDEX_MAP.get('ground floor') ?? 3) + 0.5;
+  }
+  const knownIdx = resolveStandardFloorIndex(normalized);
+  if (knownIdx !== undefined) {
+    return knownIdx;
+  }
+  return FLOOR_OPTIONS.length + 100;
 }
 
 /**
@@ -395,13 +449,191 @@ export function sortFloorsByBuildingOrder(floorNames: Iterable<string>): string[
   for (const f of floorNames) {
     present.add((f || 'Ground Floor').trim() || 'Ground Floor');
   }
-  const ordered: string[] = [];
-  for (const standard of FLOOR_OPTIONS) {
-    if (present.has(standard)) {
-      ordered.push(standard);
-      present.delete(standard);
+  return Array.from(present).sort((a, b) => {
+    const rankA = getFloorOrderRank(a);
+    const rankB = getFloorOrderRank(b);
+    if (rankA !== rankB) return rankA - rankB;
+    return a.localeCompare(b);
+  });
+}
+
+/**
+ * Light-surface-only floor badge/header classes for always-light panels (e.g. CAD Floor Plan studio).
+ */
+export function getLightFloorAccent(floorName?: string): {
+  swatch: string;
+  tabActive: string;
+  tabInactive: string;
+  banner: string;
+  bannerText: string;
+  bannerMeta: string;
+  activeBadge: string;
+  subtotal: string;
+} {
+  const name = getFloorColorTheme(floorName).name;
+  const MAP: Record<
+    string,
+    {
+      swatch: string;
+      tabActive: string;
+      tabInactive: string;
+      banner: string;
+      bannerText: string;
+      bannerMeta: string;
+      activeBadge: string;
+      subtotal: string;
     }
-  }
-  const extras = Array.from(present).sort((a, b) => a.localeCompare(b));
-  return [...ordered, ...extras];
+  > = {
+    slate: {
+      swatch: 'bg-slate-500',
+      tabActive: 'bg-slate-200 border-slate-400 text-slate-900',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-slate-100 hover:border-slate-300',
+      banner: 'bg-slate-200 border-slate-300 hover:bg-slate-200/80',
+      bannerText: 'text-slate-900',
+      bannerMeta: 'text-slate-700',
+      activeBadge: 'bg-slate-700 text-white',
+      subtotal: 'bg-slate-100 border-slate-300 text-slate-900',
+    },
+    stone: {
+      swatch: 'bg-stone-500',
+      tabActive: 'bg-stone-200 border-stone-400 text-stone-900',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-stone-100 hover:border-stone-300',
+      banner: 'bg-stone-200 border-stone-300 hover:bg-stone-200/80',
+      bannerText: 'text-stone-900',
+      bannerMeta: 'text-stone-700',
+      activeBadge: 'bg-stone-700 text-white',
+      subtotal: 'bg-stone-100 border-stone-300 text-stone-900',
+    },
+    zinc: {
+      swatch: 'bg-blue-500',
+      tabActive: 'bg-blue-100 border-blue-400 text-blue-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-blue-50 hover:border-blue-200',
+      banner: 'bg-blue-100 border-blue-300 hover:bg-blue-100/80',
+      bannerText: 'text-blue-950',
+      bannerMeta: 'text-blue-800',
+      activeBadge: 'bg-blue-700 text-white',
+      subtotal: 'bg-blue-50 border-blue-200 text-blue-900',
+    },
+    emerald: {
+      swatch: 'bg-emerald-500',
+      tabActive: 'bg-emerald-100 border-emerald-400 text-emerald-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-emerald-50 hover:border-emerald-200',
+      banner: 'bg-emerald-100 border-emerald-300 hover:bg-emerald-100/80',
+      bannerText: 'text-emerald-950',
+      bannerMeta: 'text-emerald-800',
+      activeBadge: 'bg-emerald-700 text-white',
+      subtotal: 'bg-emerald-50 border-emerald-200 text-emerald-900',
+    },
+    sky: {
+      swatch: 'bg-sky-500',
+      tabActive: 'bg-sky-100 border-sky-400 text-sky-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-sky-50 hover:border-sky-200',
+      banner: 'bg-sky-100 border-sky-300 hover:bg-sky-100/80',
+      bannerText: 'text-sky-950',
+      bannerMeta: 'text-sky-800',
+      activeBadge: 'bg-sky-700 text-white',
+      subtotal: 'bg-sky-50 border-sky-200 text-sky-900',
+    },
+    indigo: {
+      swatch: 'bg-indigo-500',
+      tabActive: 'bg-indigo-100 border-indigo-400 text-indigo-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-indigo-50 hover:border-indigo-200',
+      banner: 'bg-indigo-100 border-indigo-300 hover:bg-indigo-100/80',
+      bannerText: 'text-indigo-950',
+      bannerMeta: 'text-indigo-800',
+      activeBadge: 'bg-indigo-700 text-white',
+      subtotal: 'bg-indigo-50 border-indigo-200 text-indigo-900',
+    },
+    violet: {
+      swatch: 'bg-violet-500',
+      tabActive: 'bg-violet-100 border-violet-400 text-violet-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-violet-50 hover:border-violet-200',
+      banner: 'bg-violet-100 border-violet-300 hover:bg-violet-100/80',
+      bannerText: 'text-violet-950',
+      bannerMeta: 'text-violet-800',
+      activeBadge: 'bg-violet-700 text-white',
+      subtotal: 'bg-violet-50 border-violet-200 text-violet-900',
+    },
+    amber: {
+      swatch: 'bg-amber-500',
+      tabActive: 'bg-amber-100 border-amber-400 text-amber-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-amber-50 hover:border-amber-200',
+      banner: 'bg-amber-100 border-amber-300 hover:bg-amber-100/80',
+      bannerText: 'text-amber-950',
+      bannerMeta: 'text-amber-800',
+      activeBadge: 'bg-amber-700 text-white',
+      subtotal: 'bg-amber-50 border-amber-200 text-amber-950',
+    },
+    teal: {
+      swatch: 'bg-teal-500',
+      tabActive: 'bg-teal-100 border-teal-400 text-teal-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-teal-50 hover:border-teal-200',
+      banner: 'bg-teal-100 border-teal-300 hover:bg-teal-100/80',
+      bannerText: 'text-teal-950',
+      bannerMeta: 'text-teal-800',
+      activeBadge: 'bg-teal-700 text-white',
+      subtotal: 'bg-teal-50 border-teal-200 text-teal-900',
+    },
+    rose: {
+      swatch: 'bg-rose-500',
+      tabActive: 'bg-rose-100 border-rose-400 text-rose-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-rose-50 hover:border-rose-200',
+      banner: 'bg-rose-100 border-rose-300 hover:bg-rose-100/80',
+      bannerText: 'text-rose-950',
+      bannerMeta: 'text-rose-800',
+      activeBadge: 'bg-rose-700 text-white',
+      subtotal: 'bg-rose-50 border-rose-200 text-rose-900',
+    },
+    cyan: {
+      swatch: 'bg-cyan-500',
+      tabActive: 'bg-cyan-100 border-cyan-400 text-cyan-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-cyan-50 hover:border-cyan-200',
+      banner: 'bg-cyan-100 border-cyan-300 hover:bg-cyan-100/80',
+      bannerText: 'text-cyan-950',
+      bannerMeta: 'text-cyan-800',
+      activeBadge: 'bg-cyan-700 text-white',
+      subtotal: 'bg-cyan-50 border-cyan-200 text-cyan-900',
+    },
+    orange: {
+      swatch: 'bg-orange-500',
+      tabActive: 'bg-orange-100 border-orange-400 text-orange-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-orange-50 hover:border-orange-200',
+      banner: 'bg-orange-100 border-orange-300 hover:bg-orange-100/80',
+      bannerText: 'text-orange-950',
+      bannerMeta: 'text-orange-800',
+      activeBadge: 'bg-orange-700 text-white',
+      subtotal: 'bg-orange-50 border-orange-200 text-orange-900',
+    },
+    fuchsia: {
+      swatch: 'bg-fuchsia-500',
+      tabActive: 'bg-fuchsia-100 border-fuchsia-400 text-fuchsia-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-fuchsia-50 hover:border-fuchsia-200',
+      banner: 'bg-fuchsia-100 border-fuchsia-300 hover:bg-fuchsia-100/80',
+      bannerText: 'text-fuchsia-950',
+      bannerMeta: 'text-fuchsia-800',
+      activeBadge: 'bg-fuchsia-700 text-white',
+      subtotal: 'bg-fuchsia-50 border-fuchsia-200 text-fuchsia-900',
+    },
+    lime: {
+      swatch: 'bg-lime-500',
+      tabActive: 'bg-lime-100 border-lime-400 text-lime-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-lime-50 hover:border-lime-200',
+      banner: 'bg-lime-100 border-lime-300 hover:bg-lime-100/80',
+      bannerText: 'text-lime-950',
+      bannerMeta: 'text-lime-800',
+      activeBadge: 'bg-lime-700 text-white',
+      subtotal: 'bg-lime-50 border-lime-200 text-lime-900',
+    },
+    yellow: {
+      swatch: 'bg-yellow-500',
+      tabActive: 'bg-yellow-100 border-yellow-400 text-yellow-950',
+      tabInactive: 'bg-transparent border-transparent text-slate-700 hover:bg-yellow-50 hover:border-yellow-200',
+      banner: 'bg-yellow-100 border-yellow-300 hover:bg-yellow-100/80',
+      bannerText: 'text-yellow-950',
+      bannerMeta: 'text-yellow-800',
+      activeBadge: 'bg-yellow-700 text-white',
+      subtotal: 'bg-yellow-50 border-yellow-200 text-yellow-950',
+    },
+  };
+  return MAP[name] ?? MAP.emerald;
 }
