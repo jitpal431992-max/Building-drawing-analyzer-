@@ -4,6 +4,11 @@ import {
   McbDbSettings,
   calculateMcbDbSchedule,
 } from './mcbDbCalculator';
+import {
+  ResolvedInventorySchema,
+  getDefaultResolvedSchema,
+  getRowCellValue,
+} from './inventorySchema';
 
 export type WiringSystemType = 'modular' | 'non-modular';
 export type ConduitType = 'pvc' | 'steel';
@@ -64,23 +69,21 @@ export interface DsrMappingSummary {
   suggestions: SuggestedDsrRow[];
 }
 
+export function getPointColumns(
+  schema: ResolvedInventorySchema = getDefaultResolvedSchema()
+): { key: string; badgeId: string; label: string }[] {
+  return schema.pointCols.map((col) => ({
+    key: col.key,
+    badgeId: col.badgeId,
+    label: col.label,
+  }));
+}
+
 export const POINT_COLUMNS: {
-  key: keyof InventoryRow;
+  key: string;
   badgeId: string;
   label: string;
-}[] = [
-  { key: 'tube20w', badgeId: '#H05', label: '20W Tube Light (4ft)' },
-  { key: 'tube40w', badgeId: '#H06', label: '40W Tube Light' },
-  { key: 'surfaceLight36w', badgeId: '#H07', label: '36W Surface Light' },
-  { key: 'recessLight20w', badgeId: '#H08', label: '20W Recess Light' },
-  { key: 'recessLight36w', badgeId: '#H09', label: '36W Recess Light' },
-  { key: 'ceilingFan1200', badgeId: '#H10', label: '1200mm Ceiling Fan' },
-  { key: 'ceilingFan1400', badgeId: '#H11', label: '1400mm Ceiling Fan' },
-  { key: 'wallFan400', badgeId: '#H12', label: '400mm Wall Fan' },
-  { key: 'exhaustFan225', badgeId: '#H13', label: '225mm Exhaust Fan' },
-  { key: 'exhaustFan300', badgeId: '#H14', label: '300mm Exhaust Fan' },
-  { key: 'bulbPoint20w', badgeId: '#H15', label: '20W Bulb Point' },
-];
+}[] = getPointColumns(getDefaultResolvedSchema());
 
 function num(v?: string): number {
   const n = parseFloat(v || '0');
@@ -212,25 +215,22 @@ export function buildDsrSuggestions(
   catalog: DSRMasterItem[],
   options: DsrMappingOptions,
   mcbSettings: McbDbSettings = DEFAULT_MCBDB_SETTINGS,
-  overrides: Record<string, string> = {}
+  overrides: Record<string, string> = {},
+  schema: ResolvedInventorySchema = getDefaultResolvedSchema()
 ): DsrMappingSummary {
-  const mcbDbResult = calculateMcbDbSchedule(rows, mcbSettings);
+  const mcbDbResult = calculateMcbDbSchedule(rows, mcbSettings, schema);
+  const activePointCols = getPointColumns(schema);
 
-  // 1. Sum all inventory columns
+  // 1. Sum all active inventory columns
   const columnSums: Record<string, number> = {};
   for (const r of rows) {
-    for (const col of POINT_COLUMNS) {
-      columnSums[col.key] = (columnSums[col.key] || 0) + num(r[col.key] as string);
+    for (const col of schema.loadCols) {
+      if (col.key === 'tonnage') continue;
+      columnSums[col.key] = (columnSums[col.key] || 0) + num(getRowCellValue(r, col.key));
     }
-    columnSums.socket5aOnBoard = (columnSums.socket5aOnBoard || 0) + num(r.socket5aOnBoard);
-    columnSums.socket2x5a = (columnSums.socket2x5a || 0) + num(r.socket2x5a);
-    columnSums.socket20a = (columnSums.socket20a || 0) + num(r.socket20a);
-    columnSums.computerBoard = (columnSums.computerBoard || 0) + num(r.computerBoard);
-    columnSums.socket3x20a = (columnSums.socket3x20a || 0) + num(r.socket3x20a);
-    columnSums.noOfAc = (columnSums.noOfAc || 0) + num(r.noOfAc);
   }
 
-  const pointsBreakdown = POINT_COLUMNS.map((c) => ({
+  const pointsBreakdown = activePointCols.map((c) => ({
     badgeId: c.badgeId,
     label: c.label,
     qty: columnSums[c.key] || 0,
@@ -275,26 +275,31 @@ export function buildDsrSuggestions(
     });
   };
 
-  // A. Total Points (#H05-#H15) -> Modular vs Non-Modular Point Wiring
+  // A. Total Points (Light + Fan) -> Modular vs Non-Modular Point Wiring
+  const pointsBadgeCode = schema.connectedRangeLabel !== 'None' ? schema.connectedRangeLabel : 'L/F';
   const pointWiringCode = getPointWiringDsrCode(options);
   pushSuggestion({
     id: 'total-points',
     group: 'points',
-    badgeCode: '#H05–#H15',
+    badgeCode: pointsBadgeCode,
     sourceLabel: `Total Point Wiring (${options.wiringType === 'modular' ? 'Modular' : 'Non-Modular / Piano'})`,
-    sourceDetail: `${options.conduitType === 'pvc' ? 'PVC' : 'Steel'} Conduit · Group ${options.pointGroup} · Sum of #H05–#H15`,
+    sourceDetail: `${options.conduitType === 'pvc' ? 'PVC' : 'Steel'} Conduit · Group ${options.pointGroup} · Sum of ${pointsBadgeCode}`,
     calculatedQty: totalPoints,
     defaultDsrCode: pointWiringCode,
-    notes: `${options.wiringType === 'modular' ? 'Modular' : 'Non-Modular'} point wiring (${totalPoints} points across #H05–#H15)`,
+    notes: `${options.wiringType === 'modular' ? 'Modular' : 'Non-Modular'} point wiring (${totalPoints} points across ${pointsBadgeCode})`,
   });
 
   // Optional Modular Electronic Fan Regulators when Modular + Ceiling Fans > 0
   const totalCeilingFans = (columnSums.ceilingFan1200 || 0) + (columnSums.ceilingFan1400 || 0);
+  const fanRegBadgeParts = [
+    schema.byKey.ceilingFan1200?.badgeId,
+    schema.byKey.ceilingFan1400?.badgeId,
+  ].filter(Boolean);
   if (options.includeFanRegulators && options.wiringType === 'modular' && totalCeilingFans > 0) {
     pushSuggestion({
       id: 'fan-regulators',
       group: 'points',
-      badgeCode: '#H10+#H11',
+      badgeCode: fanRegBadgeParts.length > 0 ? fanRegBadgeParts.join('+') : 'F',
       sourceLabel: 'Modular Electronic Fan Regulators',
       sourceDetail: 'For 1200mm + 1400mm Ceiling Fans (2-module stepped regulator)',
       calculatedQty: totalCeilingFans,
@@ -303,215 +308,217 @@ export function buildDsrSuggestions(
     });
   }
 
-  // B. All Inventory Items (#H05 - #H22)
-  const inventoryCatalogDefaults: {
-    id: string;
-    badgeCode: string;
-    label: string;
-    detail: string;
-    qty: number;
-    defaultCode: string;
-    note?: string;
-  }[] = [
-    {
+  // B. Active Inventory Load Items (built-in + custom across L, F, S, AC)
+  const builtInMetaMap: Record<
+    string,
+    { id: string; label: string; detail: string; defaultCode: string }
+  > = {
+    tube20w: {
       id: 'inv-tube20w',
-      badgeCode: '#H05',
       label: '20W Tube Light Fitting (4ft)',
       detail: 'Supplying, Installation, Testing & Commissioning of 18–22W LED Batten',
-      qty: columnSums.tube20w || 0,
       defaultCode: '8.9.1',
     },
-    {
+    tube40w: {
       id: 'inv-tube40w',
-      badgeCode: '#H06',
       label: '40W Tube Light Fitting',
       detail: 'Supplying, Installation, Testing & Commissioning of 40W LED Batten',
-      qty: columnSums.tube40w || 0,
       defaultCode: '8.9.4',
     },
-    {
+    surfaceLight36w: {
       id: 'inv-surface36w',
-      badgeCode: '#H07',
       label: '36W Surface LED Light',
       detail: 'Supplying, Installation, Testing & Commissioning of 2x2 ft 36W LED Panel',
-      qty: columnSums.surfaceLight36w || 0,
       defaultCode: '8.6.4',
     },
-    {
+    recessLight20w: {
       id: 'inv-recess20w',
-      badgeCode: '#H08',
       label: '20W Recess LED Light',
       detail: 'Supplying, Installation, Testing & Commissioning of 22W LED SMD Downlighter',
-      qty: columnSums.recessLight20w || 0,
       defaultCode: '8.1.5',
     },
-    {
+    recessLight36w: {
       id: 'inv-recess36w',
-      badgeCode: '#H09',
       label: '36W Recess LED Light',
       detail: 'Supplying, Installation, Testing & Commissioning of 36W Recess LED Panel',
-      qty: columnSums.recessLight36w || 0,
       defaultCode: '8.6.10',
     },
-    {
-      id: 'inv-fan1200',
-      badgeCode: '#H10',
-      label: '1200mm Ceiling Fan',
-      detail: 'SITC of 1200mm BLDC Ceiling Fan (or swap to 1.44 ITC only)',
-      qty: columnSums.ceilingFan1200 || 0,
-      defaultCode: '9.2.3',
-    },
-    {
-      id: 'inv-fan1400',
-      badgeCode: '#H11',
-      label: '1400mm Ceiling Fan',
-      detail: 'SITC of 1400mm BLDC Ceiling Fan (or swap to 1.44 ITC only)',
-      qty: columnSums.ceilingFan1400 || 0,
-      defaultCode: '9.2.4',
-    },
-    {
-      id: 'inv-wallfan400',
-      badgeCode: '#H12',
-      label: '400mm Wall Fan (ITC)',
-      detail: 'Installation, Testing & Commissioning of wall bracket / fan fitting',
-      qty: columnSums.wallFan400 || 0,
-      defaultCode: '1.35',
-    },
-    {
-      id: 'inv-exhaust225',
-      badgeCode: '#H13',
-      label: '225mm Exhaust Fan (ITC)',
-      detail: 'Installation, Testing & Commissioning of Exhaust Fan up to 450mm sweep',
-      qty: columnSums.exhaustFan225 || 0,
-      defaultCode: '1.50.1',
-    },
-    {
-      id: 'inv-exhaust300',
-      badgeCode: '#H14',
-      label: '300mm Exhaust Fan (ITC)',
-      detail: 'Installation, Testing & Commissioning of Exhaust Fan up to 450mm sweep',
-      qty: columnSums.exhaustFan300 || 0,
-      defaultCode: '1.50.1',
-    },
-    {
+    bulbPoint20w: {
       id: 'inv-bulb20w',
-      badgeCode: '#H15',
       label: '20W Bulb Point Fitting',
       detail: 'Installation & Commissioning of wall/ceiling lamp holder/fitting',
-      qty: columnSums.bulbPoint20w || 0,
       defaultCode: '1.35',
     },
-    {
+    ceilingFan1200: {
+      id: 'inv-fan1200',
+      label: '1200mm Ceiling Fan',
+      detail: 'SITC of 1200mm BLDC Ceiling Fan (or swap to 1.44 ITC only)',
+      defaultCode: '9.2.3',
+    },
+    ceilingFan1400: {
+      id: 'inv-fan1400',
+      label: '1400mm Ceiling Fan',
+      detail: 'SITC of 1400mm BLDC Ceiling Fan (or swap to 1.44 ITC only)',
+      defaultCode: '9.2.4',
+    },
+    wallFan400: {
+      id: 'inv-wallfan400',
+      label: '400mm Wall Fan (ITC)',
+      detail: 'Installation, Testing & Commissioning of wall bracket / fan fitting',
+      defaultCode: '1.35',
+    },
+    exhaustFan225: {
+      id: 'inv-exhaust225',
+      label: '225mm Exhaust Fan (ITC)',
+      detail: 'Installation, Testing & Commissioning of Exhaust Fan up to 450mm sweep',
+      defaultCode: '1.50.1',
+    },
+    exhaustFan300: {
+      id: 'inv-exhaust300',
+      label: '300mm Exhaust Fan (ITC)',
+      detail: 'Installation, Testing & Commissioning of Exhaust Fan up to 450mm sweep',
+      defaultCode: '1.50.1',
+    },
+    socket5aOnBoard: {
       id: 'inv-socket5a',
-      badgeCode: '#H16',
       label: `5A Socket on Switch Board (${options.wiringType === 'modular' ? 'Modular' : 'Piano'})`,
       detail: options.wiringType === 'modular' ? 'Modular 3-pin 5/6A socket outlet' : 'Piano 3-pin 5/6A socket outlet',
-      qty: columnSums.socket5aOnBoard || 0,
       defaultCode: options.wiringType === 'modular' ? '1.24.4' : '1.23.4',
     },
-    {
+    socket2x5a: {
       id: 'inv-socket2x5a',
-      badgeCode: '#H17',
       label: `2×5A Socket Point (${options.wiringType === 'modular' ? 'Modular' : 'Piano'})`,
       detail:
         options.wiringType === 'modular'
           ? 'GI box + modular plate with 2 nos. 3-pin 5/6A socket & switch'
           : 'Metal box + 2 nos. 5/6A piano switch & socket',
-      qty: columnSums.socket2x5a || 0,
       defaultCode: options.wiringType === 'modular' ? '1.56' : '1.29',
     },
-    {
+    socket20a: {
       id: 'inv-socket20a',
-      badgeCode: '#H18',
       label: `20A Power Socket (${options.wiringType === 'modular' ? 'Modular' : 'Piano'})`,
       detail:
         options.wiringType === 'modular'
           ? 'GI box + modular plate with 25A modular socket & SP MCB'
           : 'Metal box + 15/16A piano switch & 6-pin socket',
-      qty: columnSums.socket20a || 0,
       defaultCode: options.wiringType === 'modular' ? '1.57' : '1.30',
     },
-    {
+    computerBoard: {
       id: 'inv-compboard',
-      badgeCode: '#H19',
       label: `Computer Board (${options.wiringType === 'modular' ? 'Modular' : 'Piano'})`,
       detail:
         options.wiringType === 'modular'
           ? 'GI box + modular plate with dual 5/6A sockets & switch'
           : 'Metal box + piano sockets for workstation',
-      qty: columnSums.computerBoard || 0,
       defaultCode: options.wiringType === 'modular' ? '1.56' : '1.29',
     },
-    {
+    socket3x20a: {
       id: 'inv-socket3x20a',
-      badgeCode: '#H20',
       label: `3×20A Power Socket (${options.wiringType === 'modular' ? 'Modular' : 'Piano'})`,
       detail:
         options.wiringType === 'modular'
           ? '20A 240V SPN industrial socket outlet with MCB (or modular 25A)'
           : '15/16A 6-pin heavy power outlet box',
-      qty: columnSums.socket3x20a || 0,
       defaultCode: options.wiringType === 'modular' ? '2.18' : '1.30',
     },
-  ];
+  };
 
-  for (const item of inventoryCatalogDefaults) {
-    pushSuggestion({
-      id: item.id,
-      group: 'inventory',
-      badgeCode: item.badgeCode,
-      sourceLabel: item.label,
-      sourceDetail: item.detail,
-      calculatedQty: item.qty,
-      defaultDsrCode: item.defaultCode,
-      notes: item.note,
-    });
-  }
-
-  // AC Units grouped by Tonnage (#H21 & #H22)
-  const acBuckets = new Map<string, { code: string; bucketLabel: string; count: number; tonDetails: string[] }>();
-  for (const r of rows) {
-    const acQty = num(r.noOfAc);
-    if (acQty <= 0) continue;
-    const ton = num(r.tonnage) > 0 ? num(r.tonnage) : 1.5;
-    const { code, bucketLabel } = getAcDsrCodeForTonnage(ton);
-    const existing = acBuckets.get(code);
-    if (existing) {
-      existing.count += acQty;
-      existing.tonDetails.push(`${acQty}×${ton}TR`);
-    } else {
-      acBuckets.set(code, {
-        code,
-        bucketLabel,
-        count: acQty,
-        tonDetails: [`${acQty}×${ton}TR`],
+  for (const col of schema.loadCols) {
+    if (col.key === 'noOfAc' || col.key === 'tonnage') continue;
+    const builtIn = builtInMetaMap[col.key];
+    if (builtIn) {
+      pushSuggestion({
+        id: builtIn.id,
+        group: 'inventory',
+        badgeCode: col.badgeId,
+        sourceLabel: builtIn.label,
+        sourceDetail: builtIn.detail,
+        calculatedQty: columnSums[col.key] || 0,
+        defaultDsrCode: builtIn.defaultCode,
+      });
+    } else if (col.isCustom) {
+      // Custom added column mapped intelligently by group & mounting type
+      let defaultCode = '1.35';
+      let detail = `Custom ${col.group} item (${col.defaultWattage ?? 0}W)`;
+      if (col.group === 'light') {
+        const m = (col.mountingType || '').toLowerCase();
+        if (m.includes('recess')) defaultCode = '8.1.5';
+        else if (m.includes('surface')) defaultCode = '8.6.4';
+        else if (m.includes('batten') || m.includes('tube')) defaultCode = '8.9.1';
+        else defaultCode = '1.35';
+        detail = `${col.mountingType || 'Light'} · ${col.defaultWattage ?? 0}W · ${col.lumenPerWatt ?? 100} lm/W (${Math.round((col.defaultWattage ?? 0) * (col.lumenPerWatt ?? 100))} lm)`;
+      } else if (col.group === 'fan') {
+        defaultCode = (col.label || '').toLowerCase().includes('exhaust') ? '1.50.1' : '9.2.3';
+        detail = `${col.diameterMm ? `${col.diameterMm}mm dia · ` : ''}${col.airDeliveryCfm ? `${Math.round(col.airDeliveryCfm).toLocaleString()} CFM · ` : ''}${col.defaultWattage ?? 0}W`;
+      } else if (col.group === 'socket') {
+        defaultCode = options.wiringType === 'modular' ? '1.57' : '1.30';
+        detail = `Custom socket · ${col.defaultWattage ?? 0}W`;
+      } else if (col.group === 'ac') {
+        defaultCode = '32.2.3';
+        detail = `Custom AC unit · ${col.defaultWattage ?? 0}W`;
+      }
+      pushSuggestion({
+        id: `inv-${col.key}`,
+        group: 'inventory',
+        badgeCode: col.badgeId,
+        sourceLabel: col.label,
+        sourceDetail: detail,
+        calculatedQty: columnSums[col.key] || 0,
+        defaultDsrCode: defaultCode,
       });
     }
   }
 
-  if (acBuckets.size === 0) {
-    pushSuggestion({
-      id: 'inv-ac-none',
-      group: 'inventory',
-      badgeCode: '#H21/#H22',
-      sourceLabel: 'Air Conditioner Units (1.5 TR Split AC)',
-      sourceDetail: 'No AC units entered in Inventory yet',
-      calculatedQty: 0,
-      defaultDsrCode: '32.2.3',
-    });
-  } else {
-    Array.from(acBuckets.values()).forEach((bucket) => {
+  // AC Units grouped by Tonnage (built-in noOfAc & tonnage)
+  const acBadgePair =
+    schema.acQtyBadge && schema.acTonnageBadge
+      ? `${schema.acQtyBadge}/${schema.acTonnageBadge}`
+      : schema.acQtyBadge || 'AC';
+  if (schema.byKey.noOfAc) {
+    const acBuckets = new Map<string, { code: string; bucketLabel: string; count: number; tonDetails: string[] }>();
+    for (const r of rows) {
+      const acQty = num(r.noOfAc);
+      if (acQty <= 0) continue;
+      const ton = schema.byKey.tonnage && num(r.tonnage) > 0 ? num(r.tonnage) : 1.5;
+      const { code, bucketLabel } = getAcDsrCodeForTonnage(ton);
+      const existing = acBuckets.get(code);
+      if (existing) {
+        existing.count += acQty;
+        existing.tonDetails.push(`${acQty}×${ton}TR`);
+      } else {
+        acBuckets.set(code, {
+          code,
+          bucketLabel,
+          count: acQty,
+          tonDetails: [`${acQty}×${ton}TR`],
+        });
+      }
+    }
+
+    if (acBuckets.size === 0) {
       pushSuggestion({
-        id: `inv-ac-${bucket.code}`,
+        id: 'inv-ac-none',
         group: 'inventory',
-        badgeCode: '#H21/#H22',
-        sourceLabel: `Air Conditioner · ${bucket.bucketLabel}`,
-        sourceDetail: `Grouped from #H21/#H22 (${bucket.tonDetails.join(', ')})`,
-        calculatedQty: bucket.count,
-        defaultDsrCode: bucket.code,
-        notes: `${bucket.bucketLabel} (${bucket.tonDetails.join(', ')})`,
+        badgeCode: acBadgePair,
+        sourceLabel: 'Air Conditioner Units (1.5 TR Split AC)',
+        sourceDetail: 'No AC units entered in Inventory yet',
+        calculatedQty: 0,
+        defaultDsrCode: '32.2.3',
       });
-    });
+    } else {
+      Array.from(acBuckets.values()).forEach((bucket) => {
+        pushSuggestion({
+          id: `inv-ac-${bucket.code}`,
+          group: 'inventory',
+          badgeCode: acBadgePair,
+          sourceLabel: `Air Conditioner · ${bucket.bucketLabel}`,
+          sourceDetail: `Grouped from ${acBadgePair} (${bucket.tonDetails.join(', ')})`,
+          calculatedQty: bucket.count,
+          defaultDsrCode: bucket.code,
+          notes: `${bucket.bucketLabel} (${bucket.tonDetails.join(', ')})`,
+        });
+      });
+    }
   }
 
   // C. Distribution Boards & Switch Boards from MCBDB Schedule

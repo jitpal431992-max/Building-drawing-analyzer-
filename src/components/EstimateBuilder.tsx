@@ -14,7 +14,7 @@ import {
   Search,
   GripVertical
 } from 'lucide-react';
-import { BOQItem, DSRMasterItem, DSRVariantItem, InventoryRow, RawEmergencyColumnKey } from '../types';
+import { BOQItem, DSRMasterItem, DSRVariantItem, InventoryRow } from '../types';
 import { formatINR, numberToIndianWords } from '../utils/formatters';
 import {
   BoqDirectSearchEntry,
@@ -36,63 +36,19 @@ import {
   RowHvacCalc,
   computeRowHvac,
 } from '../data/hvacStandards';
+import { useInventorySchema } from '../context/InventorySchemaContext';
+import { getRowCellValue } from '../data/inventorySchema';
 
 const STORAGE_KEY_BUILDING_LOAD_SETTINGS = 'dsr_building_load_settings_v1';
 const STORAGE_KEY_HVAC_SETTINGS = 'dsr_inventory_hvac_settings_v1';
 
 interface ExportInventoryCol {
-  key: keyof Omit<
-    InventoryRow,
-    | 'id'
-    | 'floor'
-    | 'luxCategoryId'
-    | 'targetLux'
-    | 'luxAutoSynced'
-    | 'acRequired'
-    | 'ventType'
-    | 'ceilingHeightFt'
-    | 'occupants'
-    | 'exposureType'
-    | 'powerSources'
-  >;
+  key: string;
   label: string;
   isNumeric: boolean;
   decimals?: number;
   width: number;
 }
-
-// Human-readable Inventory columns strictly WITHOUT any Column IDs
-const EXPORT_INVENTORY_COLS: ExportInventoryCol[] = [
-  { key: 'room', label: 'Room', isNumeric: false, width: 24 },
-  { key: 'sqmt', label: 'SQMT', isNumeric: true, decimals: 2, width: 10 },
-  { key: 'sqft', label: 'Sqft', isNumeric: true, decimals: 1, width: 10 },
-  { key: 'tube20w', label: '20W Tube', isNumeric: true, decimals: 0, width: 11 },
-  { key: 'tube40w', label: '40W Tube', isNumeric: true, decimals: 0, width: 11 },
-  { key: 'surfaceLight36w', label: '36W Surface Light', isNumeric: true, decimals: 0, width: 16 },
-  { key: 'recessLight20w', label: '20W Recess Light', isNumeric: true, decimals: 0, width: 16 },
-  { key: 'recessLight36w', label: '36W Recess Light', isNumeric: true, decimals: 0, width: 16 },
-  { key: 'ceilingFan1200', label: '1200 mm Ceiling Fan', isNumeric: true, decimals: 0, width: 18 },
-  { key: 'ceilingFan1400', label: '1400 mm Ceiling Fan', isNumeric: true, decimals: 0, width: 18 },
-  { key: 'wallFan400', label: '400 mm Wall Fan', isNumeric: true, decimals: 0, width: 15 },
-  { key: 'exhaustFan225', label: '225 mm Exhaust Fan', isNumeric: true, decimals: 0, width: 17 },
-  { key: 'exhaustFan300', label: '300 mm Exhaust Fan', isNumeric: true, decimals: 0, width: 17 },
-  { key: 'bulbPoint20w', label: '20W Bulb Point', isNumeric: true, decimals: 0, width: 14 },
-  { key: 'socket5aOnBoard', label: '5A on Board', isNumeric: true, decimals: 0, width: 12 },
-  { key: 'socket2x5a', label: '2x5A Socket', isNumeric: true, decimals: 0, width: 12 },
-  { key: 'socket20a', label: '20A Socket', isNumeric: true, decimals: 0, width: 12 },
-  { key: 'computerBoard', label: 'Computer Board', isNumeric: true, decimals: 0, width: 15 },
-  { key: 'socket3x20a', label: '3x20A Socket', isNumeric: true, decimals: 0, width: 13 },
-  { key: 'noOfAc', label: 'No. of AC', isNumeric: true, decimals: 0, width: 11 },
-  { key: 'tonnage', label: 'Tonnage (TR)', isNumeric: true, decimals: 2, width: 13 },
-];
-
-const POWER_SPLIT_KEYS = new Set<string>([
-  'socket2x5a',
-  'socket20a',
-  'computerBoard',
-  'socket3x20a',
-  'noOfAc',
-]);
 
 function nNum(v?: string): number {
   if (!v) return 0;
@@ -175,6 +131,7 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
   onClearEstimate,
   onBackToCatalog,
 }) => {
+  const { schema } = useInventorySchema();
   const [projectName, setProjectName] = useState('Electrical & Mechanical Installation Project');
   const [department, setDepartment] = useState('Central Public Works Department (CPWD)');
   const [location, setLocation] = useState('New Delhi');
@@ -382,8 +339,40 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
     // =========================================================================
     // SHEET 2: FLOOR-WISE INVENTORY (Strictly NO Column IDs)
     // =========================================================================
+    const exportInvCols: ExportInventoryCol[] = [
+      ...schema.coreCols.filter((c) => c.key !== 'slNo' && c.key !== 'floor'),
+      ...schema.loadCols,
+    ].map((c) => {
+      const decimals =
+        c.key === 'sqmt' || c.key === 'tonnage' ? 2 : c.key === 'sqft' ? 1 : 0;
+      const label =
+        c.key === 'tonnage' ? 'Tonnage (TR)' : c.label;
+      return {
+        key: c.key,
+        label,
+        isNumeric: c.type === 'number',
+        decimals,
+        width: Math.max(12, Math.min(24, label.length + 4)),
+      };
+    });
+    const powerSplitKeys = new Set<string>(schema.powerToggleCols.map((c) => c.key));
+    const initSplitMap = (): Record<string, { raw: number; emergency: number }> => {
+      const map: Record<string, { raw: number; emergency: number }> = {
+        tonnage: { raw: 0, emergency: 0 },
+      };
+      for (const key of powerSplitKeys) {
+        map[key] = { raw: 0, emergency: 0 };
+      }
+      return map;
+    };
+    const isRowColEmergency = (row: InventoryRow, key: string): boolean => {
+      const override = row.powerSources?.[key];
+      if (override) return override === 'emergency';
+      return schema.byKey[key]?.defaultPowerSource === 'emergency';
+    };
+
     const orderedFloors = getOrderedFloors(inventoryRows);
-    const invTotalCols = 1 + EXPORT_INVENTORY_COLS.length; // Sl.no. + Inventory columns
+    const invTotalCols = 1 + exportInvCols.length; // Sl.no. + Inventory columns
     const invMerges: XlsxRange[] = [
       { s: { r: 0, c: 0 }, e: { r: 0, c: invTotalCols - 1 } },
       { s: { r: 1, c: 0 }, e: { r: 1, c: invTotalCols - 1 } },
@@ -409,14 +398,7 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
       invSheetData.push(['No rooms available in inventory. Add rooms on the Inventory page to populate this schedule.']);
     } else {
       const grandTotals: Record<string, number> = {};
-      const grandSplit: Record<string, { raw: number; emergency: number }> = {
-        socket2x5a: { raw: 0, emergency: 0 },
-        socket20a: { raw: 0, emergency: 0 },
-        computerBoard: { raw: 0, emergency: 0 },
-        socket3x20a: { raw: 0, emergency: 0 },
-        noOfAc: { raw: 0, emergency: 0 },
-        tonnage: { raw: 0, emergency: 0 },
-      };
+      const grandSplit = initSplitMap();
 
       for (const floorName of orderedFloors) {
         const floorRows = inventoryRows.filter((r) => (r.floor || 'Ground Floor') === floorName);
@@ -440,17 +422,10 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
         invMerges.push({ s: { r: bannerIdx, c: 0 }, e: { r: bannerIdx, c: invTotalCols - 1 } });
 
         // Clean human-readable column headers (no Column IDs)
-        invSheetData.push(['Sl.no.', ...EXPORT_INVENTORY_COLS.map((c) => c.label)]);
+        invSheetData.push(['Sl.no.', ...exportInvCols.map((c) => c.label)]);
 
         const floorTotals: Record<string, number> = {};
-        const floorSplit: Record<string, { raw: number; emergency: number }> = {
-          socket2x5a: { raw: 0, emergency: 0 },
-          socket20a: { raw: 0, emergency: 0 },
-          computerBoard: { raw: 0, emergency: 0 },
-          socket3x20a: { raw: 0, emergency: 0 },
-          noOfAc: { raw: 0, emergency: 0 },
-          tonnage: { raw: 0, emergency: 0 },
-        };
+        const floorSplit = initSplitMap();
 
         floorRows.forEach((row, idx) => {
           const sqmRaw = nNum(row.sqmt);
@@ -459,11 +434,11 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
           const effSqft = sftRaw > 0 ? sftRaw : sqmRaw > 0 ? sqmRaw * 10.7639104 : 0;
 
           const cells: (string | number)[] = [idx + 1];
-          for (const col of EXPORT_INVENTORY_COLS) {
+          for (const col of exportInvCols) {
             if (!col.isNumeric) {
-              cells.push(row[col.key] || 'Unnamed Room');
+              cells.push(getRowCellValue(row, col.key) || 'Unnamed Room');
             } else {
-              let numVal = nNum(row[col.key]);
+              let numVal = nNum(getRowCellValue(row, col.key));
               if (col.key === 'sqmt') numVal = effSqm;
               if (col.key === 'sqft') numVal = effSqft;
               const rounded = roundNum(numVal, col.decimals ?? 0);
@@ -472,8 +447,8 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
               floorTotals[col.key] = (floorTotals[col.key] || 0) + numVal;
               grandTotals[col.key] = (grandTotals[col.key] || 0) + numVal;
 
-              if (POWER_SPLIT_KEYS.has(col.key)) {
-                const isEmg = row.powerSources?.[col.key as RawEmergencyColumnKey] === 'emergency';
+              if (powerSplitKeys.has(col.key)) {
+                const isEmg = isRowColEmergency(row, col.key);
                 if (isEmg) {
                   floorSplit[col.key].emergency += numVal;
                   grandSplit[col.key].emergency += numVal;
@@ -482,7 +457,7 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
                   grandSplit[col.key].raw += numVal;
                 }
               } else if (col.key === 'tonnage') {
-                const isAcEmg = row.powerSources?.noOfAc === 'emergency';
+                const isAcEmg = isRowColEmergency(row, 'noOfAc');
                 if (isAcEmg) {
                   floorSplit.tonnage.emergency += numVal;
                   grandSplit.tonnage.emergency += numVal;
@@ -500,7 +475,7 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
         invSheetData.push([
           '',
           `${floorName} — Total (${floorRows.length} rooms)`,
-          ...EXPORT_INVENTORY_COLS.slice(1).map((col) =>
+          ...exportInvCols.slice(1).map((col) =>
             roundNum(floorTotals[col.key] || 0, col.decimals ?? 0)
           ),
         ]);
@@ -509,8 +484,8 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
         invSheetData.push([
           '',
           `${floorName} — Emergency Marked`,
-          ...EXPORT_INVENTORY_COLS.slice(1).map((col) => {
-            if (POWER_SPLIT_KEYS.has(col.key)) {
+          ...exportInvCols.slice(1).map((col) => {
+            if (powerSplitKeys.has(col.key)) {
               return roundNum(floorSplit[col.key].emergency, 0);
             }
             if (col.key === 'tonnage') {
@@ -522,8 +497,8 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
         invSheetData.push([
           '',
           `${floorName} — Raw Marked`,
-          ...EXPORT_INVENTORY_COLS.slice(1).map((col) => {
-            if (POWER_SPLIT_KEYS.has(col.key)) {
+          ...exportInvCols.slice(1).map((col) => {
+            if (powerSplitKeys.has(col.key)) {
               return roundNum(floorSplit[col.key].raw, 0);
             }
             if (col.key === 'tonnage') {
@@ -540,15 +515,15 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
       invSheetData.push([
         '',
         `BUILDING GRAND TOTAL (${inventoryRows.length} rooms)`,
-        ...EXPORT_INVENTORY_COLS.slice(1).map((col) =>
+        ...exportInvCols.slice(1).map((col) =>
           roundNum(grandTotals[col.key] || 0, col.decimals ?? 0)
         ),
       ]);
       invSheetData.push([
         '',
         'Building Power Split — Emergency Total',
-        ...EXPORT_INVENTORY_COLS.slice(1).map((col) => {
-          if (POWER_SPLIT_KEYS.has(col.key)) return roundNum(grandSplit[col.key].emergency, 0);
+        ...exportInvCols.slice(1).map((col) => {
+          if (powerSplitKeys.has(col.key)) return roundNum(grandSplit[col.key].emergency, 0);
           if (col.key === 'tonnage') return roundNum(grandSplit.tonnage.emergency, 2);
           return '';
         }),
@@ -556,8 +531,8 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
       invSheetData.push([
         '',
         'Building Power Split — Raw Total',
-        ...EXPORT_INVENTORY_COLS.slice(1).map((col) => {
-          if (POWER_SPLIT_KEYS.has(col.key)) return roundNum(grandSplit[col.key].raw, 0);
+        ...exportInvCols.slice(1).map((col) => {
+          if (powerSplitKeys.has(col.key)) return roundNum(grandSplit[col.key].raw, 0);
           if (col.key === 'tonnage') return roundNum(grandSplit.tonnage.raw, 2);
           return '';
         }),
@@ -565,7 +540,7 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
     }
 
     const wsInv = XLSX.utils.aoa_to_sheet(invSheetData);
-    wsInv['!cols'] = [{ wch: 8 }, ...EXPORT_INVENTORY_COLS.map((c) => ({ wch: c.width }))];
+    wsInv['!cols'] = [{ wch: 8 }, ...exportInvCols.map((c) => ({ wch: c.width }))];
     wsInv['!merges'] = invMerges;
     XLSX.utils.book_append_sheet(wb, wsInv, 'Floor-Wise Inventory');
 
@@ -574,7 +549,7 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
     // =========================================================================
     const loadSettings = loadBuildingSettings();
     const roomLoads: RoomLoadCalc[] = inventoryRows.map((row) =>
-      computeRoomBuildingLoad(row, loadSettings)
+      computeRoomBuildingLoad(row, loadSettings, schema)
     );
     const pf =
       loadSettings.powerFactor > 0 && loadSettings.powerFactor <= 1
@@ -819,7 +794,7 @@ export const EstimateBuilder: React.FC<EstimateBuilderProps> = ({
     const hvacSettings = loadHvacSettings();
     const roomHvacs: { row: InventoryRow; hvac: RowHvacCalc }[] = inventoryRows.map((row) => ({
       row,
-      hvac: computeRowHvac(row, hvacSettings),
+      hvac: computeRowHvac(row, hvacSettings, schema),
     }));
 
     const hvacTotals = roomHvacs.reduce(

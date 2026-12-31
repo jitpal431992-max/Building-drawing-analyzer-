@@ -31,6 +31,7 @@ import {
   buildDsrSuggestions,
   flattenCatalogForPicker,
 } from '../data/dsrInventoryMapper';
+import { useInventorySchema } from '../context/InventorySchemaContext';
 
 const STORAGE_KEY_MAPPING_OPTS = 'dsr_mapping_options_v1';
 const STORAGE_KEY_MAPPING_OVERRIDES = 'dsr_mapping_code_overrides_v1';
@@ -57,6 +58,7 @@ export const DsrInventoryBoqPage: React.FC<DsrInventoryBoqPageProps> = ({
   onGoToEstimate,
   onNotify,
 }) => {
+  const { schema } = useInventorySchema();
   const [options, setOptions] = useState<DsrMappingOptions>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_MAPPING_OPTS);
@@ -116,9 +118,18 @@ export const DsrInventoryBoqPage: React.FC<DsrInventoryBoqPageProps> = ({
     }
   }, [codeOverrides]);
 
+  const allLoadRangesLabel = [
+    schema.lightRange !== 'None' ? schema.lightRange : '',
+    schema.fanRange !== 'None' ? schema.fanRange : '',
+    schema.socketRange !== 'None' ? schema.socketRange : '',
+    schema.acRange !== 'None' ? schema.acRange : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+
   const summary = useMemo(
-    () => buildDsrSuggestions(rows, catalogItems, options, mcbSettings, codeOverrides),
-    [rows, catalogItems, options, mcbSettings, codeOverrides]
+    () => buildDsrSuggestions(rows, catalogItems, options, mcbSettings, codeOverrides, schema),
+    [rows, catalogItems, options, mcbSettings, codeOverrides, schema]
   );
 
   const flatCatalogChoices = useMemo(
@@ -244,7 +255,7 @@ export const DsrInventoryBoqPage: React.FC<DsrInventoryBoqPageProps> = ({
           options.wiringType === 'modular' ? 'Modular' : 'Non-Modular (Piano)'
         } | Conduit: ${options.conduitType === 'pvc' ? 'PVC' : 'Steel'} | Group ${
           options.pointGroup
-        } | Total Points (#H05–#H15): ${summary.totalPoints}`,
+        } | Total Points (${schema.connectedRangeLabel}): ${summary.totalPoints}`,
       ],
       [],
       [
@@ -472,7 +483,7 @@ export const DsrInventoryBoqPage: React.FC<DsrInventoryBoqPageProps> = ({
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800/80 text-xs">
           <div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-600 dark:text-slate-400">Total Points (#H05–#H15)</span>
+              <span className="text-slate-600 dark:text-slate-400">Total Points ({schema.connectedRangeLabel})</span>
               <button
                 type="button"
                 onClick={() => setShowPointsBreakdown((v) => !v)}
@@ -497,7 +508,9 @@ export const DsrInventoryBoqPage: React.FC<DsrInventoryBoqPageProps> = ({
           </div>
 
           <div>
-            <span className="text-slate-600 dark:text-slate-400 block">Inventory Equipment (#H05–#H22)</span>
+            <span className="text-slate-600 dark:text-slate-400 block">
+              Inventory Equipment ({allLoadRangesLabel || 'None'})
+            </span>
             <div className="flex items-baseline gap-2 mt-0.5">
               <span className="font-mono tabular-nums font-bold text-cyan-700 dark:text-cyan-300 text-base">
                 {summary.totalInventoryUnits}
@@ -533,12 +546,12 @@ export const DsrInventoryBoqPage: React.FC<DsrInventoryBoqPageProps> = ({
           </div>
         </div>
 
-        {/* Collapsible #H05-#H15 Total Points Breakdown */}
+        {/* Collapsible Total Points Breakdown */}
         {showPointsBreakdown && (
           <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 space-y-2">
             <div className="flex items-center justify-between text-xs">
               <span className="font-semibold text-slate-950 dark:text-white">
-                Point Calculation (#H05–#H15) = {summary.totalPoints} Points
+                Point Calculation ({schema.connectedRangeLabel}) = {summary.totalPoints} Points
               </span>
               <span className="text-slate-600 dark:text-slate-400">
                 Mapped to DSR {totalPointRow?.resolvedDsrCode} @{' '}

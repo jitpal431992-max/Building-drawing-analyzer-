@@ -1,0 +1,161 @@
+{
+  "defaultSettings": {
+    "defaultHeightFt": 10,
+    "generalAch": 6,
+    "toiletAch": 12,
+    "kitchenLabAch": 15,
+    "maxAreaPer1200FanSqm": 14,
+    "maxAreaPer1400FanSqm": 20,
+    "cfm225Exhaust": 350,
+    "cfm300Exhaust": 650,
+    "keepFansInAcRoom": true,
+    "btuPerPerson": 450,
+    "wattsPerComputerBoard": 250,
+    "safetyFactorPct": 10,
+    "preferredAcUnitTr": 0
+  },
+  "exposurePresets": [
+    {
+      "id": "normal",
+      "label": "Standard / Mid-Floor Interior (24 BTU/sq.ft)",
+      "shortLabel": "Mid-Floor (24 BTU/sf)",
+      "btuPerSqft": 24,
+      "notes": "Shaded walls, intermediate floor, standard window glazing"
+    },
+    {
+      "id": "sunny",
+      "label": "Top Floor / Direct Sun / West Glass (32 BTU/sq.ft)",
+      "shortLabel": "Top/Sunny (32 BTU/sf)",
+      "btuPerSqft": 32,
+      "notes": "Exposed roof slab or heavy solar glass facade"
+    },
+    {
+      "id": "high-load",
+      "label": "Conference / Classroom / Dense Hall (36 BTU/sq.ft)",
+      "shortLabel": "Dense/Conf (36 BTU/sf)",
+      "btuPerSqft": 36,
+      "notes": "Higher fresh-air intake & frequent door opening"
+    },
+    {
+      "id": "server-ot",
+      "label": "Server Room / Hospital OT / Lab (45 BTU/sq.ft)",
+      "shortLabel": "Server/OT (45 BTU/sf)",
+      "btuPerSqft": 45,
+      "notes": "24x7 equipment / critical precision temperature control"
+    }
+  ],
+  "coolingLoadReferenceChart": [
+    {
+      "areaSqft": 100,
+      "areaSqm": 9.3,
+      "normalBtu": 6000,
+      "normalTr": 0.5,
+      "sunnyTr": 0.75,
+      "denseTr": 0.85,
+      "suggestedAc": "1 × 1.0 TR Split"
+    },
+    {
+      "areaSqft": 150,
+      "areaSqm": 13.9,
+      "normalBtu": 9600,
+      "normalTr": 0.8,
+      "sunnyTr": 1,
+      "denseTr": 1.2,
+      "suggestedAc": "1 × 1.0 TR Split"
+    },
+    {
+      "areaSqft": 200,
+      "areaSqm": 18.6,
+      "normalBtu": 12000,
+      "normalTr": 1,
+      "sunnyTr": 1.35,
+      "denseTr": 1.5,
+      "suggestedAc": "1 × 1.5 TR Split"
+    },
+    {
+      "areaSqft": 250,
+      "areaSqm": 23.2,
+      "normalBtu": 15600,
+      "normalTr": 1.3,
+      "sunnyTr": 1.6,
+      "denseTr": 1.85,
+      "suggestedAc": "1 × 1.5 TR (or 2.0 TR Top Flr)"
+    },
+    {
+      "areaSqft": 300,
+      "areaSqm": 27.9,
+      "normalBtu": 18000,
+      "normalTr": 1.5,
+      "sunnyTr": 1.9,
+      "denseTr": 2.2,
+      "suggestedAc": "1 × 2.0 TR Split"
+    },
+    {
+      "areaSqft": 400,
+      "areaSqm": 37.2,
+      "normalBtu": 24000,
+      "normalTr": 2,
+      "sunnyTr": 2.5,
+      "denseTr": 2.9,
+      "suggestedAc": "2 × 1.5 TR (or 1 × 2.0 TR)"
+    },
+    {
+      "areaSqft": 500,
+      "areaSqm": 46.5,
+      "normalBtu": 30000,
+      "normalTr": 2.5,
+      "sunnyTr": 3.1,
+      "denseTr": 3.6,
+      "suggestedAc": "2 × 1.5 TR = 3.0 TR"
+    },
+    {
+      "areaSqft": 650,
+      "areaSqm": 60.4,
+      "normalBtu": 39600,
+      "normalTr": 3.3,
+      "sunnyTr": 4.1,
+      "denseTr": 4.7,
+      "suggestedAc": "2 × 2.0 TR = 4.0 TR"
+    },
+    {
+      "areaSqft": 800,
+      "areaSqm": 74.3,
+      "normalBtu": 48000,
+      "normalTr": 4,
+      "sunnyTr": 5,
+      "denseTr": 5.8,
+      "suggestedAc": "3 × 1.5 TR or 2 × 2.0 TR"
+    },
+    {
+      "areaSqft": 1000,
+      "areaSqm": 92.9,
+      "normalBtu": 60000,
+      "normalTr": 5,
+      "sunnyTr": 6.2,
+      "denseTr": 7.2,
+      "suggestedAc": "3 × 2.0 TR or 2 × 3.0 TR"
+    }
+  ],
+  "builtInFanSpecs": {
+    "ceilingFan1200": {
+      "coverage": "12–14 m² (~150 sq.ft) per fan",
+      "application": "Standard offices, bedrooms, cabins"
+    },
+    "ceilingFan1400": {
+      "coverage": "18–22 m² (~220 sq.ft) per fan",
+      "application": "Large halls, classrooms, wards"
+    },
+    "wallFan400": {
+      "coverage": "6–9 m² spot circulation",
+      "application": "Kitchens, corridors, guard booths"
+    },
+    "exhaustFan225": {
+      "coverage": "Up to 350 CFM @ 12 ACH",
+      "application": "Standard toilets / washrooms (≤ 18 m²)"
+    },
+    "exhaustFan300": {
+      "coverage": "350–650 CFM @ 12–15 ACH",
+      "application": "Large toilets, kitchens, pantries, labs"
+    }
+  }
+}

@@ -1,5 +1,10 @@
-import { InventoryRow, RawEmergencyColumnKey } from '../types';
+import { InventoryRow } from '../types';
 import { FLOOR_OPTIONS } from './wattageTable';
+import {
+  ResolvedInventorySchema,
+  getDefaultResolvedSchema,
+  getRowCellValue,
+} from './inventorySchema';
 
 export interface McbDbSettings {
   sparePercent: number; // Default 20%
@@ -233,40 +238,72 @@ export interface McbDbCalculationResult {
 
 export function calculateMcbDbSchedule(
   rows: InventoryRow[],
-  settings: McbDbSettings = DEFAULT_MCBDB_SETTINGS
+  settings: McbDbSettings = DEFAULT_MCBDB_SETTINGS,
+  schema: ResolvedInventorySchema = getDefaultResolvedSchema()
 ): McbDbCalculationResult {
   const sparePct = settings.sparePercent >= 0 ? settings.sparePercent : 20;
   const ptsPerSb = settings.pointsPerSwitchBoard > 0 ? settings.pointsPerSwitchBoard : 8;
 
-  const isEmergency = (row: InventoryRow, key: RawEmergencyColumnKey) =>
-    row.powerSources?.[key] === 'emergency';
+  const isEmergency = (row: InventoryRow, key: string) => {
+    const col = schema.byKey[key];
+    const defMode = col?.defaultPowerSource === 'emergency' ? 'emergency' : 'raw';
+    const override = row.powerSources?.[key];
+    return override === 'emergency' ? true : override === 'raw' ? false : defMode === 'emergency';
+  };
+
+  const hasSocket2x5a = Boolean(schema.byKey.socket2x5a);
+  const hasComputerBoard = Boolean(schema.byKey.computerBoard);
+  const hasSocket20a = Boolean(schema.byKey.socket20a);
+  const hasSocket3x20a = Boolean(schema.byKey.socket3x20a);
+  const hasNoOfAc = Boolean(schema.byKey.noOfAc);
+
+  // Separate custom sockets & custom AC columns that contribute to LDB / PDB ways
+  const customPowerSocketCols = schema.socketCols.filter(
+    (c) => c.isCustom && c.defaultPowerSource !== 'connected' && c.defaultPowerSource !== 'socket_5a'
+  );
+  const customAcCols = schema.acCols.filter((c) => c.isCustom);
+
+  const ldbSocketBadgeParts = [
+    hasSocket2x5a ? schema.getBadge('socket2x5a') : '',
+    hasComputerBoard ? schema.getBadge('computerBoard') : '',
+  ].filter(Boolean);
+  const pdbPowerBadgeParts = [
+    hasSocket20a ? schema.getBadge('socket20a') : '',
+    hasSocket3x20a ? schema.getBadge('socket3x20a') : '',
+    hasNoOfAc ? schema.getBadge('noOfAc') : '',
+    ...customPowerSocketCols.map((c) => c.badgeId),
+    ...customAcCols.map((c) => c.badgeId),
+  ].filter(Boolean);
+  const pdbBadgeNote = pdbPowerBadgeParts.length > 0 ? pdbPowerBadgeParts.join(' + ') : 'Power';
+  const pointsRangeNote = schema.connectedRangeLabel !== 'None' ? schema.connectedRangeLabel : 'Points';
 
   // Rule 1 & 2: Room-wise switch boards and SP MCB counts
   const rooms: RoomSwitchBoardCalc[] = rows.map((row) => {
     const floor = row.floor || 'Ground Floor';
     const room = row.room || 'Unnamed Room';
 
-    const pointsH05H15 =
-      nQty(row.tube20w) +
-      nQty(row.tube40w) +
-      nQty(row.surfaceLight36w) +
-      nQty(row.recessLight20w) +
-      nQty(row.recessLight36w) +
-      nQty(row.ceilingFan1200) +
-      nQty(row.ceilingFan1400) +
-      nQty(row.wallFan400) +
-      nQty(row.exhaustFan225) +
-      nQty(row.exhaustFan300) +
-      nQty(row.bulbPoint20w);
+    const pointsH05H15 = schema.pointCols.reduce(
+      (sum, col) => sum + nQty(getRowCellValue(row, col.key)),
+      0
+    );
 
     const switchBoards = pointsH05H15 > 0 ? Math.ceil(pointsH05H15 / ptsPerSb) : 0;
 
-    const h17Socket2x5a = nQty(row.socket2x5a);
-    const h19ComputerBoard = nQty(row.computerBoard);
+    const h17Socket2x5a = hasSocket2x5a ? nQty(row.socket2x5a) : 0;
+    const h19ComputerBoard = hasComputerBoard ? nQty(row.computerBoard) : 0;
 
-    const h18Qty = nQty(row.socket20a);
-    const h20Qty = nQty(row.socket3x20a);
-    const h21Qty = nQty(row.noOfAc);
+    const h18Qty = hasSocket20a ? nQty(row.socket20a) : 0;
+    const h20Qty = hasSocket3x20a ? nQty(row.socket3x20a) : 0;
+    const h21Qty = hasNoOfAc ? nQty(row.noOfAc) : 0;
+
+    let customEmgPower = 0;
+    let customRawPower = 0;
+    for (const c of [...customPowerSocketCols, ...customAcCols]) {
+      const q = nQty(getRowCellValue(row, c.key));
+      if (q <= 0) continue;
+      if (isEmergency(row, c.key)) customEmgPower += q;
+      else customRawPower += q;
+    }
 
     return {
       rowId: row.id,
@@ -277,10 +314,10 @@ export function calculateMcbDbSchedule(
       h17Socket2x5a,
       h19ComputerBoard,
       emgH18Socket20a: isEmergency(row, 'socket20a') ? h18Qty : 0,
-      emgH20Socket3x20a: isEmergency(row, 'socket3x20a') ? h20Qty : 0,
+      emgH20Socket3x20a: (isEmergency(row, 'socket3x20a') ? h20Qty : 0) + customEmgPower,
       emgH21Ac: isEmergency(row, 'noOfAc') ? h21Qty : 0,
       rawH18Socket20a: !isEmergency(row, 'socket20a') ? h18Qty : 0,
-      rawH20Socket3x20a: !isEmergency(row, 'socket3x20a') ? h20Qty : 0,
+      rawH20Socket3x20a: (!isEmergency(row, 'socket3x20a') ? h20Qty : 0) + customRawPower,
       rawH21Ac: !isEmergency(row, 'noOfAc') ? h21Qty : 0,
     };
   });
@@ -489,7 +526,7 @@ export function calculateMcbDbSchedule(
         usedWays: usedSbPts,
         spareWays: spareSbPts,
         wayUnit: 'Boards',
-        basisNote: `${f.pointsH05H15} pts (#H05–#H15) ÷ ${ptsPerSb} = ${f.switchBoards} SB (${usedSbPts} used / ${spareSbPts} spare pts)`,
+        basisNote: `${f.pointsH05H15} pts (${pointsRangeNote}) ÷ ${ptsPerSb} = ${f.switchBoards} SB (${usedSbPts} used / ${spareSbPts} spare pts)`,
       });
     }
 
@@ -510,7 +547,7 @@ export function calculateMcbDbSchedule(
         usedWays: usage.usedWays,
         spareWays: usage.spareWays,
         wayUnit: 'SP Ways',
-        basisNote: `${f.switchBoards} SB + ${f.h17Socket2x5a} (#H17) + ${f.h19ComputerBoard} (#H19) = ${f.ldbBaseWays} + ${sparePct}% spare = ${f.ldbReqWays} SP ways`,
+        basisNote: `${f.switchBoards} SB${ldbSocketBadgeParts.length > 0 ? ` + ${f.h17Socket2x5a + f.h19ComputerBoard} (${ldbSocketBadgeParts.join(' + ')})` : ''} = ${f.ldbBaseWays} + ${sparePct}% spare = ${f.ldbReqWays} SP ways`,
       });
     });
 
@@ -531,7 +568,7 @@ export function calculateMcbDbSchedule(
         usedWays: usage.usedWays,
         spareWays: usage.spareWays,
         wayUnit: 'SP Ways',
-        basisNote: `${f.ldbAlloc.totalBoards} LDB + ${f.emgH18} (#H18) + ${f.emgH20} (#H20) + ${f.emgH21} (#H21) Emg = ${f.emgPdbBaseWays} + ${sparePct}% spare = ${f.emgPdbReqWays} SP ways`,
+        basisNote: `${f.ldbAlloc.totalBoards} LDB + ${f.emgPowerTotal} (${pdbBadgeNote}) Emg = ${f.emgPdbBaseWays} + ${sparePct}% spare = ${f.emgPdbReqWays} SP ways`,
       });
     });
 
@@ -552,7 +589,7 @@ export function calculateMcbDbSchedule(
         usedWays: usage.usedWays,
         spareWays: usage.spareWays,
         wayUnit: 'SP Ways',
-        basisNote: `${f.rawH18} (#H18) + ${f.rawH20} (#H20) + ${f.rawH21} (#H21) Raw = ${f.rawPdbBaseWays} + ${sparePct}% spare = ${f.rawPdbReqWays} SP ways`,
+        basisNote: `${f.rawPowerTotal} (${pdbBadgeNote}) Raw = ${f.rawPdbBaseWays} + ${sparePct}% spare = ${f.rawPdbReqWays} SP ways`,
       });
     });
 

@@ -141,12 +141,18 @@ export interface FloorPlanRoom {
 export type VentilationRoomType = 'general' | 'toilet' | 'kitchen_lab';
 export type CoolingExposureType = 'normal' | 'sunny' | 'high-load' | 'server-ot';
 export type PowerSourceType = 'raw' | 'emergency';
-export type RawEmergencyColumnKey =
-  | 'socket2x5a'
-  | 'socket20a'
-  | 'computerBoard'
-  | 'socket3x20a'
-  | 'noOfAc';
+export type InventoryColumnGroup =
+  | 'core'
+  | 'lux'
+  | 'hvac'
+  | 'light'
+  | 'fan'
+  | 'socket'
+  | 'ac';
+export type InventoryLoadGroup = 'light' | 'fan' | 'socket' | 'ac';
+export type ColumnDefaultPowerSource = 'connected' | 'socket_5a' | 'raw' | 'emergency';
+
+export type RawEmergencyColumnKey = string;
 
 export interface InventoryRow {
   id: string;
@@ -160,7 +166,8 @@ export interface InventoryRow {
   ceilingHeightFt?: string;
   occupants?: string;
   exposureType?: CoolingExposureType;
-  powerSources?: Partial<Record<RawEmergencyColumnKey, PowerSourceType>>;
+  powerSources?: Partial<Record<string, PowerSourceType>>;
+  customValues?: Record<string, string>;
   sqmt: string;
   sqft: string;
   tube20w: string;
@@ -186,24 +193,24 @@ export interface InventoryRow {
 export interface InventoryColumn {
   id: string;
   badgeId: string;
-  key:
-    | 'slNo'
-    | keyof Omit<
-        InventoryRow,
-        | 'id'
-        | 'luxCategoryId'
-        | 'targetLux'
-        | 'luxAutoSynced'
-        | 'acRequired'
-        | 'ventType'
-        | 'ceilingHeightFt'
-        | 'occupants'
-        | 'exposureType'
-        | 'powerSources'
-      >;
+  key: string;
   label: string;
   type: 'serial' | 'text' | 'number';
+  group: InventoryColumnGroup;
   minWidth: string;
+  isBuiltIn?: boolean;
+  isCustom?: boolean;
+  isComputed?: boolean;
+  defaultWattage?: number;
+  // Light Load specs
+  lumenPerWatt?: number;
+  mountingType?: string;
+  // Fan Load specs
+  airDeliveryCfm?: number;
+  diameterMm?: number;
+  // Electrical load classification
+  defaultPowerSource?: ColumnDefaultPowerSource;
+  pdfReferenceNote?: string;
 }
 
 export interface FilterOptions {

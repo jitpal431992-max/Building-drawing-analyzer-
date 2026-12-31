@@ -18,6 +18,7 @@ import {
   McbDbSettings,
   calculateMcbDbSchedule,
 } from '../data/mcbDbCalculator';
+import { useInventorySchema } from '../context/InventorySchemaContext';
 import {
   SldDocument,
   applySldOverridesToMcbDbResult,
@@ -57,6 +58,7 @@ export const McbDbCalculation: React.FC<McbDbCalculationProps> = ({
   onProceedToNext,
   onNotify,
 }) => {
+  const { schema } = useInventorySchema();
   const [settings, setSettings] = useState<McbDbSettings>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_MCBDB_SETTINGS);
@@ -107,7 +109,28 @@ export const McbDbCalculation: React.FC<McbDbCalculationProps> = ({
     }
   }, [sldDoc]);
 
-  const baseResult = useMemo(() => calculateMcbDbSchedule(rows, settings), [rows, settings]);
+  const baseResult = useMemo(
+    () => calculateMcbDbSchedule(rows, settings, schema),
+    [rows, settings, schema]
+  );
+  const ldbSocketLabels = useMemo(() => {
+    const ids = [
+      schema.getBadge('socket2x5a'),
+      schema.getBadge('computerBoard'),
+    ].filter(Boolean);
+    return ids.length > 0 ? ids.join(' + ') : '2x5A/Comp';
+  }, [schema]);
+  const pdbSocketAcLabels = useMemo(() => {
+    const ids = [
+      schema.getBadge('socket20a'),
+      schema.getBadge('socket3x20a'),
+      schema.getBadge('noOfAc'),
+      ...schema.allCols
+        .filter((c) => c.isCustom && (c.group === 'socket' || c.group === 'ac'))
+        .map((c) => c.badgeId),
+    ].filter(Boolean);
+    return ids.length > 0 ? ids.join(' + ') : 'Power/AC';
+  }, [schema]);
   const currentScheduleSignature = useMemo(
     () => computeMcbDbScheduleSignature(baseResult),
     [baseResult]
@@ -220,7 +243,7 @@ export const McbDbCalculation: React.FC<McbDbCalculationProps> = ({
     const roomSheet = [
       ['Room-Wise Switch Board Calculation (Rule 1)'],
       [],
-      ['Sl.no.', 'Floor', 'Room', '#H05-#H15 Points', `Switch Boards (ceil ÷ ${settings.pointsPerSwitchBoard})`],
+      ['Sl.no.', 'Floor', 'Room', `${schema.connectedRangeLabel} Points`, `Switch Boards (ceil ÷ ${settings.pointsPerSwitchBoard})`],
       ...result.rooms.map((r, i) => [i + 1, r.floor, r.room, r.pointsH05H15, r.switchBoards]),
     ];
     const ws3 = XLSX.utils.aoa_to_sheet(roomSheet);
@@ -396,10 +419,10 @@ export const McbDbCalculation: React.FC<McbDbCalculationProps> = ({
 
         {showRules && (
           <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 space-y-1 leading-relaxed">
-            <div><strong className="text-slate-950 dark:text-white">1. Switch Boards:</strong> ceil(#H05–#H15 ÷ {settings.pointsPerSwitchBoard}) per room per floor.</div>
-            <div><strong className="text-slate-950 dark:text-white">2–3. LDB (2P: 2+4, 2+6, 2+10, 2+14):</strong> Switch Boards + #H17 + #H19 + {settings.sparePercent}% spare.</div>
-            <div><strong className="text-slate-950 dark:text-white">4. Emergency PDB (4P: 4+12, 4+18, 4+24):</strong> LDBs + Emergency (#H18 + #H20 + #H21) + {settings.sparePercent}% spare.</div>
-            <div><strong className="text-slate-950 dark:text-white">4a. Raw PDB &amp; Raw VTPNDB:</strong> Raw (#H18 + #H20 + #H21) + {settings.sparePercent}% spare; Raw VTPNDB = Raw PDBs + {settings.sparePercent}% spare.</div>
+            <div><strong className="text-slate-950 dark:text-white">1. Switch Boards:</strong> ceil({schema.connectedRangeLabel} ÷ {settings.pointsPerSwitchBoard}) per room per floor.</div>
+            <div><strong className="text-slate-950 dark:text-white">2–3. LDB (2P: 2+4, 2+6, 2+10, 2+14):</strong> Switch Boards + {ldbSocketLabels} + {settings.sparePercent}% spare.</div>
+            <div><strong className="text-slate-950 dark:text-white">4. Emergency PDB (4P: 4+12, 4+18, 4+24):</strong> LDBs + Emergency ({pdbSocketAcLabels}) + {settings.sparePercent}% spare.</div>
+            <div><strong className="text-slate-950 dark:text-white">4a. Raw PDB &amp; Raw VTPNDB:</strong> Raw ({pdbSocketAcLabels}) + {settings.sparePercent}% spare; Raw VTPNDB = Raw PDBs + {settings.sparePercent}% spare.</div>
             <div><strong className="text-slate-950 dark:text-white">5 &amp; 7. VTPNDB (4P MCCB: 4+12, 4+24, 4+36; 3P = size ÷ 3):</strong> Single-LDB / single-PDB floors skip floor DB and merge into Common PDB / Common VTPNDB when &gt;1 qualifies.</div>
           </div>
         )}
@@ -751,7 +774,7 @@ export const McbDbCalculation: React.FC<McbDbCalculationProps> = ({
             <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-950/80 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-950 dark:text-white">Room-Wise Switch Boards</h3>
               <span className="text-xs text-slate-600 dark:text-slate-400">
-                ceil(#H05–#H15 ÷ {settings.pointsPerSwitchBoard})
+                ceil({schema.connectedRangeLabel} ÷ {settings.pointsPerSwitchBoard})
               </span>
             </div>
 
@@ -762,7 +785,7 @@ export const McbDbCalculation: React.FC<McbDbCalculationProps> = ({
                     <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-800 w-10 text-center">#</th>
                     <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-800">Floor</th>
                     <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-800">Room</th>
-                    <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-800 text-right">Points (#H05–#H15)</th>
+                    <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-800 text-right">Points ({schema.connectedRangeLabel})</th>
                     <th className="py-2 px-3 text-right text-emerald-700 dark:text-emerald-300">Switch Boards</th>
                   </tr>
                 </thead>

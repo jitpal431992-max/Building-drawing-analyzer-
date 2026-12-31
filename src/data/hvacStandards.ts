@@ -1,5 +1,11 @@
 import { CoolingExposureType, InventoryRow, VentilationRoomType } from '../types';
 import { getLuxReferenceById, resolveLuxReferenceId } from './luxLevels';
+import hvacStandardsData from './hvacStandardsData.json';
+import {
+  ResolvedInventorySchema,
+  getDefaultResolvedSchema,
+  getRowCellValue,
+} from './inventorySchema';
 
 export interface HvacDesignSettings {
   defaultHeightFt: number;
@@ -17,21 +23,8 @@ export interface HvacDesignSettings {
   preferredAcUnitTr: number; // 0 = Auto optimal split/cassette sizing
 }
 
-export const DEFAULT_HVAC_SETTINGS: HvacDesignSettings = {
-  defaultHeightFt: 10, // ~3.05 m standard ceiling height
-  generalAch: 6, // 6 air changes/hour for offices & general rooms
-  toiletAch: 12, // 12 air changes/hour per CPWD / NBC / ASHRAE for toilets
-  kitchenLabAch: 15, // 15 air changes/hour for kitchens, pantries & labs
-  maxAreaPer1200FanSqm: 14, // ~150 sq.ft coverage per 1200mm ceiling fan
-  maxAreaPer1400FanSqm: 20, // ~215 sq.ft coverage per 1400mm ceiling fan
-  cfm225Exhaust: 350, // 225 mm exhaust fan (~600 CMH / 350 CFM)
-  cfm300Exhaust: 650, // 300 mm exhaust fan (~1100 CMH / 650 CFM)
-  keepFansInAcRoom: true,
-  btuPerPerson: 450, // 250 sensible + 200 latent BTU/hr per person
-  wattsPerComputerBoard: 250, // PC / workstation heat dissipation
-  safetyFactorPct: 10,
-  preferredAcUnitTr: 0, // Auto
-};
+export const DEFAULT_HVAC_SETTINGS: HvacDesignSettings =
+  hvacStandardsData.defaultSettings as HvacDesignSettings;
 
 export interface ExposurePreset {
   id: CoolingExposureType;
@@ -41,36 +34,12 @@ export interface ExposurePreset {
   notes: string;
 }
 
-export const EXPOSURE_PRESETS: ExposurePreset[] = [
-  {
-    id: 'normal',
-    label: 'Standard / Mid-Floor Interior (24 BTU/sq.ft)',
-    shortLabel: 'Mid-Floor (24 BTU/sf)',
-    btuPerSqft: 24,
-    notes: 'Shaded walls, intermediate floor, standard window glazing',
-  },
-  {
-    id: 'sunny',
-    label: 'Top Floor / Direct Sun / West Glass (32 BTU/sq.ft)',
-    shortLabel: 'Top/Sunny (32 BTU/sf)',
-    btuPerSqft: 32,
-    notes: 'Exposed roof slab or heavy solar glass facade',
-  },
-  {
-    id: 'high-load',
-    label: 'Conference / Classroom / Dense Hall (36 BTU/sq.ft)',
-    shortLabel: 'Dense/Conf (36 BTU/sf)',
-    btuPerSqft: 36,
-    notes: 'Higher fresh-air intake & frequent door opening',
-  },
-  {
-    id: 'server-ot',
-    label: 'Server Room / Hospital OT / Lab (45 BTU/sq.ft)',
-    shortLabel: 'Server/OT (45 BTU/sf)',
-    btuPerSqft: 45,
-    notes: '24x7 equipment / critical precision temperature control',
-  },
-];
+export const EXPOSURE_PRESETS: ExposurePreset[] =
+  hvacStandardsData.exposurePresets as ExposurePreset[];
+
+const EXPOSURE_PRESET_BY_ID = new Map<string, ExposurePreset>(
+  EXPOSURE_PRESETS.map((preset) => [preset.id, preset])
+);
 
 export interface CoolingChartRefRow {
   areaSqft: number;
@@ -82,26 +51,49 @@ export interface CoolingChartRefRow {
   suggestedAc: string;
 }
 
-export const COOLING_LOAD_REFERENCE_CHART: CoolingChartRefRow[] = [
-  { areaSqft: 100, areaSqm: 9.3, normalBtu: 6000, normalTr: 0.5, sunnyTr: 0.75, denseTr: 0.85, suggestedAc: '1 × 1.0 TR Split' },
-  { areaSqft: 150, areaSqm: 13.9, normalBtu: 9600, normalTr: 0.8, sunnyTr: 1.0, denseTr: 1.2, suggestedAc: '1 × 1.0 TR Split' },
-  { areaSqft: 200, areaSqm: 18.6, normalBtu: 12000, normalTr: 1.0, sunnyTr: 1.35, denseTr: 1.5, suggestedAc: '1 × 1.5 TR Split' },
-  { areaSqft: 250, areaSqm: 23.2, normalBtu: 15600, normalTr: 1.3, sunnyTr: 1.6, denseTr: 1.85, suggestedAc: '1 × 1.5 TR (or 2.0 TR Top Flr)' },
-  { areaSqft: 300, areaSqm: 27.9, normalBtu: 18000, normalTr: 1.5, sunnyTr: 1.9, denseTr: 2.2, suggestedAc: '1 × 2.0 TR Split' },
-  { areaSqft: 400, areaSqm: 37.2, normalBtu: 24000, normalTr: 2.0, sunnyTr: 2.5, denseTr: 2.9, suggestedAc: '2 × 1.5 TR (or 1 × 2.0 TR)' },
-  { areaSqft: 500, areaSqm: 46.5, normalBtu: 30000, normalTr: 2.5, sunnyTr: 3.1, denseTr: 3.6, suggestedAc: '2 × 1.5 TR = 3.0 TR' },
-  { areaSqft: 650, areaSqm: 60.4, normalBtu: 39600, normalTr: 3.3, sunnyTr: 4.1, denseTr: 4.7, suggestedAc: '2 × 2.0 TR = 4.0 TR' },
-  { areaSqft: 800, areaSqm: 74.3, normalBtu: 48000, normalTr: 4.0, sunnyTr: 5.0, denseTr: 5.8, suggestedAc: '3 × 1.5 TR or 2 × 2.0 TR' },
-  { areaSqft: 1000, areaSqm: 92.9, normalBtu: 60000, normalTr: 5.0, sunnyTr: 6.2, denseTr: 7.2, suggestedAc: '3 × 2.0 TR or 2 × 3.0 TR' },
-];
+export const COOLING_LOAD_REFERENCE_CHART: CoolingChartRefRow[] =
+  hvacStandardsData.coolingLoadReferenceChart as CoolingChartRefRow[];
 
-export const FAN_EXHAUST_SPECS = [
-  { badge: 'H10', item: '1200 mm Ceiling Fan', airDeliveryCfm: '7,400 CFM (210 CMM)', coverage: '12–14 m² (~150 sq.ft) per fan', application: 'Standard offices, bedrooms, cabins' },
-  { badge: 'H11', item: '1400 mm Ceiling Fan', airDeliveryCfm: '9,000 CFM (255 CMM)', coverage: '18–22 m² (~220 sq.ft) per fan', application: 'Large halls, classrooms, wards' },
-  { badge: 'H12', item: '400 mm Wall Fan', airDeliveryCfm: '2,600 CFM (75 CMM)', coverage: '6–9 m² spot circulation', application: 'Kitchens, corridors, guard booths' },
-  { badge: 'H13', item: '225 mm Exhaust Fan', airDeliveryCfm: '350 CFM (600 CMH)', coverage: 'Up to 350 CFM @ 12 ACH', application: 'Standard toilets / washrooms (≤ 18 m²)' },
-  { badge: 'H14', item: '300 mm Exhaust Fan', airDeliveryCfm: '650 CFM (1,100 CMH)', coverage: '350–650 CFM @ 12–15 ACH', application: 'Large toilets, kitchens, pantries, labs' },
-];
+export interface FanExhaustSpecRow {
+  badge: string;
+  key: string;
+  item: string;
+  airDeliveryCfm: string;
+  diameterMm?: number;
+  coverage: string;
+  application: string;
+}
+
+const BUILT_IN_FAN_SPECS: Record<string, { coverage: string; application: string }> =
+  hvacStandardsData.builtInFanSpecs;
+
+export function getFanExhaustSpecs(
+  schema: ResolvedInventorySchema = getDefaultResolvedSchema()
+): FanExhaustSpecRow[] {
+  return schema.fanCols.map((col) => {
+    const builtInMeta = BUILT_IN_FAN_SPECS[col.key];
+    const cfm = col.airDeliveryCfm ?? 0;
+    const cmm = cfm > 0 ? Math.round(cfm / 35.3147) : 0;
+    const cfmText =
+      cfm > 0 ? `${Math.round(cfm).toLocaleString()} CFM (${cmm.toLocaleString()} CMM)` : 'Custom';
+    const diaText = col.diameterMm ? `${col.diameterMm} mm dia` : 'Custom fan';
+    return {
+      badge: col.badgeId,
+      key: col.key,
+      item: col.label,
+      airDeliveryCfm: cfmText,
+      diameterMm: col.diameterMm,
+      coverage: builtInMeta ? builtInMeta.coverage : diaText,
+      application: builtInMeta
+        ? builtInMeta.application
+        : `Custom fan (${diaText}${col.defaultWattage ? `, ${col.defaultWattage}W` : ''})`,
+    };
+  });
+}
+
+export const FAN_EXHAUST_SPECS: FanExhaustSpecRow[] = getFanExhaustSpecs(
+  getDefaultResolvedSchema()
+);
 
 export function inferVentTypeFromRoom(roomName?: string, luxCategoryId?: string): VentilationRoomType {
   const name = (roomName || '').toLowerCase();
@@ -291,7 +283,11 @@ function nVal(v?: string): number {
   return isNaN(n) || n < 0 ? 0 : n;
 }
 
-export function computeRowHvac(row: InventoryRow, settings: HvacDesignSettings): RowHvacCalc {
+export function computeRowHvac(
+  row: InventoryRow,
+  settings: HvacDesignSettings,
+  schema: ResolvedInventorySchema = getDefaultResolvedSchema()
+): RowHvacCalc {
   const sqmtRaw = nVal(row.sqmt);
   const sqftRaw = nVal(row.sqft);
   const areaSqm = sqmtRaw > 0 ? sqmtRaw : sqftRaw > 0 ? sqftRaw / 10.7639 : 0;
@@ -374,22 +370,28 @@ export function computeRowHvac(row: InventoryRow, settings: HvacDesignSettings):
   const deliveredExhaustCfm =
     recH13 * settings.cfm225Exhaust + recH14 * settings.cfm300Exhaust;
 
-  // Lighting & Equipment heat gains tied to Inventory columns
-  const lightingWatts =
-    nVal(row.tube20w) * 20 +
-    nVal(row.tube40w) * 40 +
-    nVal(row.surfaceLight36w) * 36 +
-    nVal(row.recessLight20w) * 20 +
-    nVal(row.recessLight36w) * 36 +
-    nVal(row.bulbPoint20w) * 20;
+  // Lighting & Equipment heat gains tied dynamically to active Inventory columns
+  let lightingWatts = 0;
+  for (const col of schema.lightCols) {
+    const qty = nVal(getRowCellValue(row, col.key));
+    if (qty <= 0) continue;
+    const nominalW = col.key === 'bulbPoint20w' ? 20 : col.defaultWattage ?? 20;
+    lightingWatts += qty * nominalW;
+  }
 
-  const equipmentWatts =
+  let equipmentWatts =
     nVal(row.computerBoard) * settings.wattsPerComputerBoard +
     nVal(row.socket20a) * 150 +
     nVal(row.socket3x20a) * 300;
+  for (const col of schema.socketCols) {
+    if (col.isCustom) {
+      const q = nVal(getRowCellValue(row, col.key));
+      if (q > 0) equipmentWatts += q * (col.defaultWattage ?? 0) * 0.3;
+    }
+  }
 
   const exposureId: CoolingExposureType = row.exposureType || 'normal';
-  const exposure = EXPOSURE_PRESETS.find((e) => e.id === exposureId) || EXPOSURE_PRESETS[0];
+  const exposure = EXPOSURE_PRESET_BY_ID.get(exposureId) || EXPOSURE_PRESETS[0];
 
   const occOverride = nVal(row.occupants);
   const effectiveOccupants =

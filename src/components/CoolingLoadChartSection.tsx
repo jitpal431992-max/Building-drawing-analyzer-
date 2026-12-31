@@ -16,10 +16,11 @@ import {
   COOLING_LOAD_REFERENCE_CHART,
   DEFAULT_HVAC_SETTINGS,
   EXPOSURE_PRESETS,
-  FAN_EXHAUST_SPECS,
   HvacDesignSettings,
   RowHvacCalc,
+  getFanExhaustSpecs,
 } from '../data/hvacStandards';
+import { useInventorySchema } from '../context/InventorySchemaContext';
 
 interface CoolingLoadChartSectionProps {
   rows: InventoryRow[];
@@ -48,8 +49,22 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
   onSyncAllToInventory,
   onSyncSingleRowToInventory,
 }) => {
+  const { schema } = useInventorySchema();
   const [activeTab, setActiveTab] = useState<'room-chart' | 'reference-chart'>('room-chart');
   const [showParameters, setShowParameters] = useState(false);
+
+  const fanSpecs = React.useMemo(() => getFanExhaustSpecs(schema), [schema]);
+  const f1200Badge = schema.getBadge('ceilingFan1200', 'F1');
+  const f1400Badge = schema.getBadge('ceilingFan1400', 'F2');
+  const fWallBadge = schema.getBadge('wallFan400', 'F3');
+  const fEx225Badge = schema.getBadge('exhaustFan225', 'F4');
+  const fEx300Badge = schema.getBadge('exhaustFan300', 'F5');
+  const acQtyBadge = schema.acQtyBadge || 'AC1';
+  const acTrBadge = schema.acTonnageBadge || 'AC2';
+  const fanRangeLabel = schema.fanRange !== 'None' ? schema.fanRange : 'Fans';
+  const acRangeLabel = schema.acRange !== 'None' ? schema.acRange : 'AC';
+  const lightRangeLabel = schema.lightRange !== 'None' ? schema.lightRange : 'Lights';
+  const socketRangeLabel = schema.socketRange !== 'None' ? schema.socketRange : 'Sockets';
 
   const acRoomsCount = rowHvacCalcs.filter((c) => c.acEnabled).length;
   const toiletCount = rowHvacCalcs.filter((c) => c.effectiveVentType === 'toilet').length;
@@ -72,7 +87,7 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
               <span className="font-semibold text-cyan-700 dark:text-cyan-300">Cooling Load &amp; Ventilation Chart</span>
               <span aria-hidden="true">·</span>
-              <span>Room-wise CFM, Toilet Exhaust (#H10–#H14) &amp; AC Sizing (#H21–#H22)</span>
+              <span>Room-wise CFM, Toilet Exhaust ({fanRangeLabel}) &amp; AC Sizing ({acRangeLabel})</span>
             </div>
             <h2 className="text-base sm:text-lg font-bold text-slate-950 dark:text-white flex items-center gap-2">
               <ThermometerSnowflake className="w-5 h-5 text-cyan-600 dark:text-cyan-400 shrink-0" />
@@ -126,10 +141,10 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
               type="button"
               onClick={onSyncAllToInventory}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold border border-cyan-500 dark:border-cyan-400/30 whitespace-nowrap transition-colors"
-              title="Recalculate and update #H10-#H14 (Fans/Exhaust) and #H21-#H22 (AC/Tonnage) across all rows"
+              title={`Recalculate and update Fan Load (${fanRangeLabel}) and AC (${acRangeLabel}) across all rows`}
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              <span>Update #H10–#H14 &amp; #H21–#H22</span>
+              <span>Update {fanRangeLabel} &amp; {acRangeLabel}</span>
             </button>
           </div>
         </div>
@@ -167,7 +182,7 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
             </span>
           </div>
           <div>
-            <span className="text-slate-600 dark:text-slate-400 block">Sized AC (#H21 / #H22)</span>
+            <span className="text-slate-600 dark:text-slate-400 block">Sized AC ({acRangeLabel})</span>
             <span className="font-mono tabular-nums font-bold text-amber-700 dark:text-amber-300 text-sm">
               {totalRecUnits} nos. · {totalRecTonnage.toFixed(1)} TR
             </span>
@@ -189,7 +204,7 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
                     onChange={(e) => onToggleAutoSync(e.target.checked)}
                     className="rounded border-slate-400 dark:border-slate-600 bg-white dark:bg-slate-900 text-cyan-600 dark:text-cyan-500"
                   />
-                  <span>Auto-update #H10–#H14 &amp; #H21–#H22 on edit</span>
+                  <span>Auto-update {fanRangeLabel} &amp; {acRangeLabel} on edit</span>
                 </label>
                 <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
                   <input
@@ -361,10 +376,10 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
                 <th className="py-2.5 px-3 font-semibold min-w-[104px] text-right whitespace-nowrap">Ht (ft)</th>
                 <th className="py-2.5 px-3 font-semibold min-w-[92px] text-right whitespace-nowrap">People</th>
                 <th className="py-2.5 px-3 font-semibold min-w-[165px]">Solar / Exposure</th>
-                <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">CFM (#H10–#H14)</th>
+                <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">CFM ({fanRangeLabel})</th>
                 <th className="py-2.5 px-3 font-semibold min-w-[210px]">Heat Gain Breakdown (BTU/hr)</th>
                 <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Cooling Load</th>
-                <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">AC (#H21 · #H22)</th>
+                <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">AC ({acRangeLabel})</th>
                 <th className="py-2.5 px-3 font-semibold text-center whitespace-nowrap">Action</th>
               </tr>
             </thead>
@@ -501,8 +516,8 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
                           </div>
                           <div className="text-[11px] text-slate-600 dark:text-slate-400">
                             {c.effectiveVentType === 'toilet'
-                              ? `H13:${c.recH13} · H14:${c.recH14}`
-                              : `H10:${c.recH10} · H11:${c.recH11} · H12:${c.recH12}`}
+                              ? `${fEx225Badge}:${c.recH13} · ${fEx300Badge}:${c.recH14}`
+                              : `${f1200Badge}:${c.recH10} · ${f1400Badge}:${c.recH11} · ${fWallBadge}:${c.recH12}`}
                           </div>
                         </div>
                       ) : (
@@ -568,12 +583,12 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
                             {c.recNoOfAc} AC · {c.recTonnage.toFixed(1)} TR
                           </div>
                           <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                            Inv: H21={row.noOfAc || '0'} · H22={row.tonnage || '0'}
+                            Inv: {acQtyBadge}={row.noOfAc || '0'} · {acTrBadge}={row.tonnage || '0'}
                           </div>
                         </div>
                       ) : (
                         <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                          H21={row.noOfAc || '0'} · H22={row.tonnage || '0'}
+                          {acQtyBadge}={row.noOfAc || '0'} · {acTrBadge}={row.tonnage || '0'}
                         </div>
                       )}
                     </td>
@@ -582,7 +597,7 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
                         type="button"
                         onClick={() => onSyncSingleRowToInventory(row.id)}
                         className="px-2.5 py-1 rounded bg-slate-100 hover:bg-cyan-600 text-slate-800 dark:bg-slate-800 dark:text-slate-200 hover:text-white border border-slate-300 dark:border-slate-700 text-[11px] font-medium whitespace-nowrap transition-colors"
-                        title="Copy calculated #H10-#H14 & #H21-#H22 into this inventory row"
+                        title={`Copy calculated ${fanRangeLabel} & ${acRangeLabel} into this inventory row`}
                       >
                         Sync Row
                       </button>
@@ -604,10 +619,10 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
                 <span className="w-2.5 h-2.5 rounded-xs bg-amber-400 inline-block" /> Occupants
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-emerald-400 inline-block" /> Lights (#H05–#H09, #H15)
+                <span className="w-2.5 h-2.5 rounded-xs bg-emerald-400 inline-block" /> Lights ({lightRangeLabel})
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-rose-400 inline-block" /> Computers / Sockets (#H18–#H20)
+                <span className="w-2.5 h-2.5 rounded-xs bg-rose-400 inline-block" /> Computers / Sockets ({socketRangeLabel})
               </span>
             </div>
             <span>1 Ton of Refrigeration (TR) = 12,000 BTU/hr = 3.517 kW</span>
@@ -635,7 +650,7 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
                     <th className="py-2 px-3 text-right">Mid-Floor TR</th>
                     <th className="py-2 px-3 text-right">Top/Sunny TR</th>
                     <th className="py-2 px-3 text-right">Dense/Conf TR</th>
-                    <th className="py-2 px-3">Recommended AC (#H21–#H22)</th>
+                    <th className="py-2 px-3">Recommended AC ({acRangeLabel})</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80 font-mono tabular-nums">
@@ -659,10 +674,10 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
             <div>
               <h3 className="text-sm font-bold text-slate-950 dark:text-white flex items-center gap-1.5">
                 <Wind className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-                <span>CFM, Toilet Ventilation &amp; Fan Sizing (#H10–#H14)</span>
+                <span>CFM, Toilet Ventilation &amp; Fan Sizing ({fanRangeLabel})</span>
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                Basis for automatic #H10–#H14 inventory allocation (Toilets @ 12 ACH · General Rooms @ 6 ACH).
+                Basis for automatic {fanRangeLabel} inventory allocation (Toilets @ {hvacSettings.toiletAch} ACH · General Rooms @ {hvacSettings.generalAch} ACH).
               </p>
             </div>
             <div className="border border-slate-300 dark:border-slate-800 rounded-lg overflow-hidden">
@@ -676,7 +691,7 @@ export const CoolingLoadChartSection: React.FC<CoolingLoadChartSectionProps> = (
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
-                  {FAN_EXHAUST_SPECS.map((spec) => (
+                  {fanSpecs.map((spec) => (
                     <tr key={spec.badge} className="hover:bg-slate-50 dark:hover:bg-slate-800/35">
                       <td className="py-2 px-2.5 font-mono text-emerald-700 dark:text-emerald-400 font-bold">{spec.badge}</td>
                       <td className="py-2 px-2.5 text-slate-950 dark:text-white font-medium">

@@ -6,36 +6,133 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  Fan,
   FileSpreadsheet,
   Layers,
+  Lightbulb,
+  Plug,
   RotateCcw,
   SlidersHorizontal,
   Table2,
+  Wind,
   Zap,
 } from 'lucide-react';
-import { InventoryRow, RawEmergencyColumnKey } from '../types';
-import { INVENTORY_COLUMNS } from '../data/inventorySchema';
+import { InventoryRow } from '../types';
+import { getRowCellValue } from '../data/inventorySchema';
+import { useInventorySchema } from '../context/InventorySchemaContext';
 import {
   BuildingLoadSettings,
   DEFAULT_BUILDING_LOAD_SETTINGS,
-  DEFAULT_WATTAGE_TABLE,
-  FLOOR_OPTIONS,
   RoomLoadCalc,
+  WattageTableEntry,
+  buildWattageTable,
   computeRoomBuildingLoad,
   getEntryWattage,
+  migrateWattageOverrides,
 } from '../data/wattageTable';
+import { getFloorColorTheme, sortFloorsByBuildingOrder } from '../utils/floorTheme';
+
+type LoadSectionKey = 'light' | 'fan' | 'socket' | 'ac';
+
+const LOAD_SECTION_ORDER: LoadSectionKey[] = ['light', 'fan', 'socket', 'ac'];
+
+const LOAD_SECTION_META: Record<
+  LoadSectionKey,
+  {
+    label: string;
+    bannerBg: string;
+    bannerText: string;
+    bannerBorder: string;
+    subtotalBg: string;
+    badgeCls: string;
+  }
+> = {
+  light: {
+    label: 'Light Load',
+    bannerBg: 'bg-amber-100/80 dark:bg-amber-950/60',
+    bannerText: 'text-amber-950 dark:text-amber-200',
+    bannerBorder: 'border-amber-300 dark:border-amber-800/80',
+    subtotalBg: 'bg-amber-50/80 dark:bg-amber-950/30',
+    badgeCls: 'bg-amber-200/70 dark:bg-amber-900/60 text-amber-950 dark:text-amber-200 border-amber-300 dark:border-amber-700',
+  },
+  fan: {
+    label: 'Fan Load',
+    bannerBg: 'bg-sky-100/80 dark:bg-sky-950/60',
+    bannerText: 'text-sky-950 dark:text-sky-200',
+    bannerBorder: 'border-sky-300 dark:border-sky-800/80',
+    subtotalBg: 'bg-sky-50/80 dark:bg-sky-950/30',
+    badgeCls: 'bg-sky-200/70 dark:bg-sky-900/60 text-sky-950 dark:text-sky-200 border-sky-300 dark:border-sky-700',
+  },
+  socket: {
+    label: 'Socket Load',
+    bannerBg: 'bg-violet-100/80 dark:bg-violet-950/60',
+    bannerText: 'text-violet-950 dark:text-violet-200',
+    bannerBorder: 'border-violet-300 dark:border-violet-800/80',
+    subtotalBg: 'bg-violet-50/80 dark:bg-violet-950/30',
+    badgeCls: 'bg-violet-200/70 dark:bg-violet-900/60 text-violet-950 dark:text-violet-200 border-violet-300 dark:border-violet-700',
+  },
+  ac: {
+    label: 'AC',
+    bannerBg: 'bg-teal-100/80 dark:bg-teal-950/60',
+    bannerText: 'text-teal-950 dark:text-teal-200',
+    bannerBorder: 'border-teal-300 dark:border-teal-800/80',
+    subtotalBg: 'bg-teal-50/80 dark:bg-teal-950/30',
+    badgeCls: 'bg-teal-200/70 dark:bg-teal-900/60 text-teal-950 dark:text-teal-200 border-teal-300 dark:border-teal-700',
+  },
+};
+
+function renderSectionIcon(group: LoadSectionKey) {
+  switch (group) {
+    case 'light':
+      return <Lightbulb className="w-3.5 h-3.5 shrink-0" />;
+    case 'fan':
+      return <Fan className="w-3.5 h-3.5 shrink-0" />;
+    case 'socket':
+      return <Plug className="w-3.5 h-3.5 shrink-0" />;
+    case 'ac':
+      return <Wind className="w-3.5 h-3.5 shrink-0" />;
+  }
+}
+
+interface ComputedItemLoad {
+  slNo: number;
+  entry: WattageTableEntry;
+  isAcEntry: boolean;
+  unitW: number;
+  rawQty: number;
+  emergencyQty: number;
+  totalQty: number;
+  rawTr: number;
+  emergencyTr: number;
+  totalTr: number;
+  rawWatts: number;
+  emergencyWatts: number;
+  connectedWatts: number;
+  demandWatts: number;
+  dfDisplay: string;
+}
+
+interface GroupedItemLoadSummary {
+  sectionKey: LoadSectionKey;
+  label: string;
+  items: ComputedItemLoad[];
+  subtotalRawQty: number;
+  subtotalEmergencyQty: number;
+  subtotalTotalQty: number;
+  subtotalTr: number;
+  subtotalConnectedWatts: number;
+  subtotalDemandWatts: number;
+}
+
+interface CompleteGroupedBreakdown {
+  groups: GroupedItemLoadSummary[];
+  flatItems: ComputedItemLoad[];
+  grandConnectedWatts: number;
+  grandDemandWatts: number;
+  grandTotalTr: number;
+}
 
 const STORAGE_KEY_BUILDING_LOAD_SETTINGS = 'dsr_building_load_settings_v1';
-
-const FLOOR_INV_COLS = INVENTORY_COLUMNS.filter((c) => c.key !== 'floor');
-
-const RAW_EMG_KEYS = new Set<string>([
-  'socket2x5a',
-  'socket20a',
-  'computerBoard',
-  'socket3x20a',
-  'noOfAc',
-]);
 
 function floorAnchorId(floorName: string): string {
   return `floor-inv-${floorName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
@@ -67,11 +164,17 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
   onProceedToNext,
   onNotify,
 }) => {
+  const { schema } = useInventorySchema();
   const [settings, setSettings] = useState<BuildingLoadSettings>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_BUILDING_LOAD_SETTINGS);
       if (saved) {
-        return { ...DEFAULT_BUILDING_LOAD_SETTINGS, ...JSON.parse(saved) };
+        const parsed = JSON.parse(saved);
+        return {
+          ...DEFAULT_BUILDING_LOAD_SETTINGS,
+          ...parsed,
+          wattageOverrides: migrateWattageOverrides(parsed?.wattageOverrides),
+        };
       }
     } catch (e) {
       console.error('Failed to load building load settings:', e);
@@ -82,10 +185,25 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
   const [activeTab, setActiveTab] = useState<'floor-wise' | 'room-wise' | 'wattage-table'>(
     'floor-wise'
   );
+  const [wattageViewMode, setWattageViewMode] = useState<'by-floor' | 'building'>('by-floor');
   const [floorFilter, setFloorFilter] = useState<string>('ALL');
   const [inventoryFloorFilter, setInventoryFloorFilter] = useState<string>('ALL');
   const [collapsedFloors, setCollapsedFloors] = useState<Set<string>>(new Set());
   const [showDfControls, setShowDfControls] = useState(false);
+
+  const floorInvCols = useMemo(
+    () => [...schema.coreCols.filter((c) => c.key !== 'floor'), ...schema.loadCols],
+    [schema]
+  );
+  const rawEmgKeys = useMemo(
+    () => new Set<string>(schema.powerToggleCols.map((c) => c.key)),
+    [schema]
+  );
+  const wattageTable = useMemo(() => buildWattageTable(schema), [schema]);
+  const socket5aEntry = useMemo(
+    () => wattageTable.find((t) => t.fieldKey === 'socket5aOnBoard'),
+    [wattageTable]
+  );
 
   useEffect(() => {
     try {
@@ -96,25 +214,15 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
   }, [settings]);
 
   const roomLoads = useMemo(
-    () => rows.map((row) => computeRoomBuildingLoad(row, settings)),
-    [rows, settings]
+    () => rows.map((row) => computeRoomBuildingLoad(row, settings, schema)),
+    [rows, settings, schema]
   );
 
-  // Ordered unique floors appearing in inventory
-  const availableFloors = useMemo(() => {
-    const present = new Set<string>(rows.map((r) => r.floor || 'Ground Floor'));
-    const ordered: string[] = [];
-    for (const f of FLOOR_OPTIONS) {
-      if (present.has(f)) {
-        ordered.push(f);
-        present.delete(f);
-      }
-    }
-    for (const extra of present) {
-      ordered.push(extra);
-    }
-    return ordered;
-  }, [rows]);
+  // Ordered unique floors appearing in inventory (shared building-order helper)
+  const availableFloors = useMemo(
+    () => sortFloorsByBuildingOrder(rows.map((r) => r.floor || 'Ground Floor')),
+    [rows]
+  );
 
   // Building-wide totals
   const buildingTotals = useMemo(() => {
@@ -221,13 +329,11 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
       const entries: { row: InventoryRow; calc: RoomLoadCalc; floorSlNo: number }[] = [];
       const colTotals: Record<string, number> = {};
       const splitTotals: Record<string, { raw: number; emergency: number }> = {
-        socket2x5a: { raw: 0, emergency: 0 },
-        socket20a: { raw: 0, emergency: 0 },
-        computerBoard: { raw: 0, emergency: 0 },
-        socket3x20a: { raw: 0, emergency: 0 },
-        noOfAc: { raw: 0, emergency: 0 },
         tonnage: { raw: 0, emergency: 0 },
       };
+      for (const col of schema.powerToggleCols) {
+        splitTotals[col.key] = { raw: 0, emergency: 0 };
+      }
 
       let areaSqm = 0;
       let connectedW = 0;
@@ -258,13 +364,16 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
         totalConnectedW += calc.totalConnectedWatts;
         totalDemandW += calc.totalDemandWatts;
 
-        for (const col of FLOOR_INV_COLS) {
+        for (const col of floorInvCols) {
           if (col.type !== 'number' || col.key === 'slNo') continue;
-          const v = nQty(row[col.key]);
+          const v = nQty(getRowCellValue(row, col.key));
           colTotals[col.key] = (colTotals[col.key] || 0) + v;
 
-          if (RAW_EMG_KEYS.has(col.key)) {
-            const isEmg = row.powerSources?.[col.key as RawEmergencyColumnKey] === 'emergency';
+          if (rawEmgKeys.has(col.key)) {
+            const stored = row.powerSources?.[col.key];
+            const isEmg =
+              stored === 'emergency' ||
+              (!stored && col.defaultPowerSource === 'emergency');
             if (isEmg) splitTotals[col.key].emergency += v;
             else splitTotals[col.key].raw += v;
           } else if (col.key === 'tonnage') {
@@ -296,7 +405,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
         },
       };
     });
-  }, [availableFloors, rows, roomLoads, buildingTotals.pf]);
+  }, [availableFloors, rows, roomLoads, buildingTotals.pf, floorInvCols, rawEmgKeys, schema]);
 
   const toggleFloorCollapse = (floorName: string) => {
     setCollapsedFloors((prev) => {
@@ -313,16 +422,11 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
     return roomLoads.filter((r) => r.floor === floorFilter);
   }, [roomLoads, floorFilter]);
 
-  // Item-wise breakdown across the building matching Wattage_table.pdf
-  const itemLoadBreakdown = useMemo(() => {
-    const relevantRows =
-      floorFilter === 'ALL'
-        ? rows
-        : rows.filter((r) => (r.floor || 'Ground Floor') === floorFilter);
-
-    return DEFAULT_WATTAGE_TABLE.map((entry, idx) => {
+  // Reusable grouped item-load aggregator synced directly with active Inventory schema
+  const computeGroupedBreakdown = (targetRows: InventoryRow[]): CompleteGroupedBreakdown => {
+    const allItems: ComputedItemLoad[] = wattageTable.map((entry, idx) => {
       const unitW = getEntryWattage(entry, settings);
-      const isAcEntry = entry.fieldKey === 'noOfAc';
+      const isAcEntry = Boolean(entry.isAcPaired);
       let rawQty = 0;
       let emergencyQty = 0;
       let rawWatts = 0;
@@ -330,15 +434,18 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
       let rawTr = 0;
       let emergencyTr = 0;
 
-      for (const row of relevantRows) {
-        const q = nQty(row[entry.fieldKey]);
+      for (const row of targetRows) {
+        const q = nQty(getRowCellValue(row, entry.fieldKey));
         if (q <= 0) continue;
         const rowTr = isAcEntry ? nQty(row.tonnage) * q : 0;
         const rowWatts = isAcEntry ? rowTr * unitW : q * unitW;
 
         if (entry.group === 'raw_emergency') {
+          const colMeta = schema.byKey[entry.fieldKey];
+          const stored = row.powerSources?.[entry.fieldKey];
           const mode =
-            row.powerSources?.[entry.fieldKey as RawEmergencyColumnKey] === 'emergency'
+            stored === 'emergency' ||
+            (!stored && colMeta?.defaultPowerSource === 'emergency')
               ? 'emergency'
               : 'raw';
           if (mode === 'emergency') {
@@ -396,15 +503,72 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
         dfDisplay,
       };
     });
-  }, [rows, floorFilter, settings]);
 
-  const handleWattageOverride = (badgeId: string, valStr: string) => {
+    const groups: GroupedItemLoadSummary[] = LOAD_SECTION_ORDER.map((sectionKey) => {
+      const items = allItems
+        .filter((it) => it.entry.sectionGroup === sectionKey)
+        .map((it, localIdx) => ({ ...it, slNo: localIdx + 1 }));
+      return {
+        sectionKey,
+        label: LOAD_SECTION_META[sectionKey].label,
+        items,
+        subtotalRawQty: items.reduce((s, it) => s + it.rawQty, 0),
+        subtotalEmergencyQty: items.reduce((s, it) => s + it.emergencyQty, 0),
+        subtotalTotalQty: items.reduce((s, it) => s + it.totalQty, 0),
+        subtotalTr: items.reduce((s, it) => s + it.totalTr, 0),
+        subtotalConnectedWatts: items.reduce((s, it) => s + it.connectedWatts, 0),
+        subtotalDemandWatts: items.reduce((s, it) => s + it.demandWatts, 0),
+      };
+    });
+
+    return {
+      groups,
+      flatItems: allItems,
+      grandConnectedWatts: groups.reduce((s, g) => s + g.subtotalConnectedWatts, 0),
+      grandDemandWatts: groups.reduce((s, g) => s + g.subtotalDemandWatts, 0),
+      grandTotalTr: groups.reduce((s, g) => s + g.subtotalTr, 0),
+    };
+  };
+
+  // Building/filter-wide grouped breakdown
+  const buildingGroupedItemLoad = useMemo(() => {
+    const relevantRows =
+      floorFilter === 'ALL'
+        ? rows
+        : rows.filter((r) => (r.floor || 'Ground Floor') === floorFilter);
+    return computeGroupedBreakdown(relevantRows);
+  }, [rows, floorFilter, settings, wattageTable, schema]);
+
+  // Floor-wise grouped breakdowns in standard building order with color themes
+  const floorWiseItemLoadBreakdowns = useMemo(() => {
+    const targetFloors =
+      floorFilter === 'ALL'
+        ? availableFloors
+        : availableFloors.filter((f) => f === floorFilter);
+    return targetFloors.map((floorName) => {
+      const fRows = rows.filter((r) => (r.floor || 'Ground Floor') === floorName);
+      const areaSqm = fRows.reduce((s, r) => {
+        const sqm = nQty(r.sqmt);
+        const sft = nQty(r.sqft);
+        return s + (sqm > 0 ? sqm : sft > 0 ? sft / 10.7639104 : 0);
+      }, 0);
+      return {
+        floorName,
+        roomCount: fRows.length,
+        areaSqm,
+        theme: getFloorColorTheme(floorName),
+        breakdown: computeGroupedBreakdown(fRows),
+      };
+    });
+  }, [rows, floorFilter, availableFloors, settings, wattageTable, schema]);
+
+  const handleWattageOverride = (fieldKey: string, valStr: string) => {
     const parsed = parseFloat(valStr);
     setSettings((prev) => ({
       ...prev,
       wattageOverrides: {
         ...prev.wattageOverrides,
-        [badgeId]: isNaN(parsed) || parsed < 0 ? 0 : parsed,
+        [fieldKey]: isNaN(parsed) || parsed < 0 ? 0 : parsed,
       },
     }));
   };
@@ -424,14 +588,14 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
       [],
       ['Load Group', 'Diversity Factor', 'Connected Load (kW)', 'Demand Load (kW)', 'Estimated kVA (PF ' + buildingTotals.pf + ')'],
       [
-        `Connected Load (#H05–#H15${settings.includeH16InConnected ? ' + #H16' : ''})`,
+        `Connected Load (${schema.connectedRangeLabel}${settings.includeH16InConnected && schema.byKey.socket5aOnBoard ? ` + ${schema.socket5aBadge}` : ''})`,
         settings.connectedDiversityFactor,
         fmtKw(buildingTotals.connectedTotalW),
         fmtKw(buildingTotals.connectedDemandW),
         Number((buildingTotals.connectedDemandW / 1000 / buildingTotals.pf).toFixed(2)),
       ],
       [
-        'Emergency Component (#H17–#H21 Emergency)',
+        `Emergency Component (${schema.rawEmgRangeLabel} Emergency)`,
         settings.emergencyDiversityFactor,
         fmtKw(buildingTotals.emergencyW),
         fmtKw(buildingTotals.emergencyDemandW),
@@ -446,7 +610,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
       ],
       [],
       [
-        'TOTAL RAW LOAD = Raw Load (#H17–#H21 Raw) × DF',
+        `TOTAL RAW LOAD = Raw Load (${schema.rawEmgRangeLabel} Raw) × DF`,
         settings.rawDiversityFactor,
         fmtKw(buildingTotals.rawW),
         fmtKw(buildingTotals.totalRawDemandW),
@@ -471,12 +635,12 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
         'Floor',
         'Rooms',
         'Area (m²)',
-        `Connected #H05–#H15 (kW)`,
+        `Connected ${schema.connectedRangeLabel} (kW)`,
         `Connected ×${settings.connectedDiversityFactor} (kW)`,
-        `Emergency #H17–#H21 (kW)`,
+        `Emergency ${schema.rawEmgRangeLabel} (kW)`,
         `Emergency ×${settings.emergencyDiversityFactor} (kW)`,
         'Total Emergency Load (kW)',
-        `Raw #H17–#H21 (kW)`,
+        `Raw ${schema.rawEmgRangeLabel} (kW)`,
         `Total Raw Load ×${settings.rawDiversityFactor} (kW)`,
         'Total Load (kW)',
         `Est. kVA (PF ${buildingTotals.pf})`,
@@ -509,15 +673,15 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
         'IS:3646 Lux Category',
         'Target Lux (lx)',
         'Area (m²)',
-        'Lighting #H05–#H09/#H15 (W)',
-        'Connected #H05–#H15 (W)',
+        `Lighting ${schema.lightRange} (W)`,
+        `Connected ${schema.connectedRangeLabel} (W)`,
         `Connected ×${settings.connectedDiversityFactor} (W)`,
-        'AC (#H21 × #H22)',
+        `AC (${schema.acFormulaLabel})`,
         'AC Load (W)',
-        'Emg #H17–#H21 (W)',
+        `Emg ${schema.rawEmgRangeLabel} (W)`,
         `Emg ×${settings.emergencyDiversityFactor} (W)`,
         'Total Emergency Load (kW)',
-        'Raw #H17–#H21 (W)',
+        `Raw ${schema.rawEmgRangeLabel} (W)`,
         `Total Raw Load ×${settings.rawDiversityFactor} (kW)`,
         'Total Load (kW)',
       ],
@@ -544,42 +708,123 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
     const ws3 = XLSX.utils.aoa_to_sheet(roomSheet);
     ws3['!cols'] = [{ wch: 8 }, { wch: 16 }, { wch: 24 }, { wch: 30 }, { wch: 14 }, ...Array(12).fill({ wch: 19 })];
 
-    const wattageSheet = [
-      ['Item-Wise Wattage Table & Building Load Calculation (#H05–#H22)'],
-      [],
-      [
-        'Sl.no.',
-        'Header ID',
-        'Item',
-        'Load Group',
-        'Unit Wattage (W or W/ton)',
-        'Raw Qty',
-        'Emergency Qty',
-        'Total Qty',
-        'Effective TR (#H22×#H21)',
-        'Connected Load (kW)',
-        'Diversity Factor',
-        'Demand Load (kW)',
-      ],
-      ...itemLoadBreakdown.map((item) => [
-        item.slNo,
-        item.isAcEntry ? '#H21 / #H22' : `#${item.entry.badgeId}`,
-        item.entry.itemLabel,
-        item.entry.group === 'connected'
-          ? 'Connected (#H05–#H15)'
-          : item.entry.group === 'socket_5a'
-          ? '5A on board (#H16)'
-          : 'Raw / Emergency (#H17–#H21)',
-        item.unitW,
-        item.rawQty,
-        item.emergencyQty,
-        item.totalQty,
-        item.isAcEntry ? Number(item.totalTr.toFixed(2)) : '',
-        fmtKw(item.connectedWatts),
-        item.dfDisplay,
-        fmtKw(item.demandWatts),
-      ]),
+    const buildGroupedSheetRows = (breakdown: CompleteGroupedBreakdown, sectionPrefix?: string) => {
+      const out: (string | number)[][] = [];
+      for (const grp of breakdown.groups) {
+        out.push([
+          sectionPrefix ? `${sectionPrefix} — ${grp.label.toUpperCase()}` : grp.label.toUpperCase(),
+          '',
+          `${grp.items.length} ${grp.items.length === 1 ? 'item' : 'items'}`,
+        ]);
+        if (grp.items.length === 0) {
+          out.push(['', '—', 'No active columns in Inventory Table for this group', '', '', '', '', '', '', '', '', '']);
+        } else {
+          for (const item of grp.items) {
+            out.push([
+              item.slNo,
+              item.isAcEntry
+                ? `${schema.acQtyBadge} / ${schema.acTonnageBadge}`
+                : item.entry.badgeId,
+              item.entry.itemLabel,
+              item.entry.group === 'connected'
+                ? `Connected (${schema.connectedRangeLabel})`
+                : item.entry.group === 'socket_5a'
+                ? `5A on board (${schema.socket5aBadge})`
+                : `Raw / Emergency (${schema.rawEmgRangeLabel})`,
+              item.unitW,
+              item.rawQty,
+              item.emergencyQty,
+              item.totalQty,
+              item.isAcEntry ? Number(item.totalTr.toFixed(2)) : '',
+              fmtKw(item.connectedWatts),
+              item.dfDisplay,
+              fmtKw(item.demandWatts),
+            ]);
+          }
+          out.push([
+            '',
+            '',
+            `${grp.label} Subtotal`,
+            '',
+            '',
+            grp.subtotalRawQty,
+            grp.subtotalEmergencyQty,
+            grp.subtotalTotalQty,
+            grp.subtotalTr > 0 ? Number(grp.subtotalTr.toFixed(2)) : '',
+            fmtKw(grp.subtotalConnectedWatts),
+            '',
+            fmtKw(grp.subtotalDemandWatts),
+          ]);
+        }
+      }
+      return out;
+    };
+
+    const wattageColHeaders = [
+      'Sl.no.',
+      'Header ID',
+      'Item',
+      'Load Group',
+      'Unit Wattage (W or W/ton)',
+      'Raw Qty',
+      'Emergency Qty',
+      'Total Qty',
+      `Effective TR (${schema.acFormulaLabel})`,
+      'Connected Load (kW)',
+      'Diversity Factor',
+      'Demand Load (kW)',
     ];
+
+    const wattageSheet: (string | number)[][] = [
+      ['Grouped & Floor-Wise Wattage Table & Building Load Calculation'],
+      ['Synced live with Inventory Table schema (added & deleted items reflected)'],
+      [],
+      ['BUILDING TOTAL — GROUPED BY LOAD TYPE'],
+      wattageColHeaders,
+      ...buildGroupedSheetRows(buildingGroupedItemLoad),
+      [
+        '',
+        '',
+        'BUILDING GRAND TOTAL',
+        '',
+        '',
+        '',
+        '',
+        '',
+        buildingGroupedItemLoad.grandTotalTr > 0
+          ? Number(buildingGroupedItemLoad.grandTotalTr.toFixed(2))
+          : '',
+        fmtKw(buildingGroupedItemLoad.grandConnectedWatts),
+        '',
+        fmtKw(buildingGroupedItemLoad.grandDemandWatts),
+      ],
+    ];
+
+    for (const fItem of floorWiseItemLoadBreakdowns) {
+      wattageSheet.push([]);
+      wattageSheet.push([
+        `FLOOR: ${fItem.floorName} (${fItem.roomCount} ${fItem.roomCount === 1 ? 'room' : 'rooms'} · ${fItem.areaSqm.toFixed(2)} m²)`,
+      ]);
+      wattageSheet.push(wattageColHeaders);
+      wattageSheet.push(...buildGroupedSheetRows(fItem.breakdown, fItem.floorName));
+      wattageSheet.push([
+        '',
+        '',
+        `${fItem.floorName} TOTAL`,
+        '',
+        '',
+        '',
+        '',
+        '',
+        fItem.breakdown.grandTotalTr > 0
+          ? Number(fItem.breakdown.grandTotalTr.toFixed(2))
+          : '',
+        fmtKw(fItem.breakdown.grandConnectedWatts),
+        '',
+        fmtKw(fItem.breakdown.grandDemandWatts),
+      ]);
+    }
+
     const ws4 = XLSX.utils.aoa_to_sheet(wattageSheet);
     ws4['!cols'] = [
       { wch: 8 },
@@ -612,21 +857,21 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
         `Total Load: ${fmtKw(grp.summary.totalDemandW)} kW (${grp.summary.kva.toFixed(2)} kVA)`,
       ]);
       floorInvSheetData.push([
-        ...FLOOR_INV_COLS.map((c) => `${c.badgeId} ${c.label}`),
+        ...floorInvCols.map((c) => `${c.badgeId} ${c.label}`),
         'Total Emergency (kW)',
         'Total Raw (kW)',
         'Total Load (kW)',
       ]);
       for (const { row, calc, floorSlNo } of grp.entries) {
         floorInvSheetData.push([
-          ...FLOOR_INV_COLS.map((col) => {
+          ...floorInvCols.map((col) => {
             if (col.key === 'slNo') return floorSlNo;
             if (col.type === 'number') {
-              const raw = row[col.key] || '';
+              const raw = getRowCellValue(row, col.key);
               const parsed = parseFloat(raw);
               return raw !== '' && !isNaN(parsed) ? parsed : 0;
             }
-            return row[col.key] || '';
+            return getRowCellValue(row, col.key);
           }),
           fmtKw(calc.totalEmergencyDemandWatts),
           fmtKw(calc.totalRawDemandWatts),
@@ -634,7 +879,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
         ]);
       }
       floorInvSheetData.push([
-        ...FLOOR_INV_COLS.map((col) => {
+        ...floorInvCols.map((col) => {
           if (col.key === 'slNo') return '';
           if (col.key === 'room') return `${grp.floorName} TOTAL`;
           return Number((grp.colTotals[col.key] || 0).toFixed(2));
@@ -647,7 +892,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
 
     const ws5 = XLSX.utils.aoa_to_sheet(floorInvSheetData);
     ws5['!cols'] = [
-      ...FLOOR_INV_COLS.map((c) => ({
+      ...floorInvCols.map((c) => ({
         wch: c.key === 'slNo' ? 8 : c.key === 'room' ? 24 : 15,
       })),
       { wch: 20 },
@@ -679,9 +924,9 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
               Building Electrical Load &amp; Demand
             </h2>
             <span className="hidden xl:inline text-[11px] text-slate-600 dark:text-slate-400">
-              <code className="font-mono text-cyan-700 dark:text-cyan-300">#H05–#H15</code> Conn ·{' '}
-              <code className="font-mono text-amber-700 dark:text-amber-300">#H17–#H21</code> Raw/Emg ·{' '}
-              <code className="font-mono text-emerald-700 dark:text-emerald-300">#H22×1500W×#H21</code>
+              <code className="font-mono text-cyan-700 dark:text-cyan-300">{schema.connectedRangeLabel}</code> Conn ·{' '}
+              <code className="font-mono text-amber-700 dark:text-amber-300">{schema.rawEmgRangeLabel}</code> Raw/Emg ·{' '}
+              <code className="font-mono text-emerald-700 dark:text-emerald-300">{schema.acFormulaLabel}</code>
             </span>
           </div>
 
@@ -729,7 +974,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
         {/* Summary Metrics Strip (Unboxed Tabular Figures) */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800/80 text-xs">
           <div>
-            <span className="text-slate-600 dark:text-slate-400 block">Connected (#H05–#H15)</span>
+            <span className="text-slate-600 dark:text-slate-400 block">Connected ({schema.connectedRangeLabel})</span>
             <span className="font-mono tabular-nums font-bold text-cyan-700 dark:text-cyan-300 text-sm">
               {(buildingTotals.connectedTotalW / 1000).toFixed(2)} kW
             </span>
@@ -739,7 +984,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
           </div>
 
           <div>
-            <span className="text-slate-600 dark:text-slate-400 block">Emergency (#H17–#H21)</span>
+            <span className="text-slate-600 dark:text-slate-400 block">Emergency ({schema.rawEmgRangeLabel})</span>
             <span className="font-mono tabular-nums font-bold text-amber-700 dark:text-amber-300 text-sm">
               {(buildingTotals.emergencyW / 1000).toFixed(2)} kW
             </span>
@@ -749,7 +994,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
           </div>
 
           <div>
-            <span className="text-slate-600 dark:text-slate-400 block">RAW (#H17–#H21)</span>
+            <span className="text-slate-600 dark:text-slate-400 block">RAW ({schema.rawEmgRangeLabel})</span>
             <span className="font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100 text-sm">
               {(buildingTotals.rawW / 1000).toFixed(2)} kW
             </span>
@@ -815,19 +1060,21 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
               <span>
                 PF: <strong className="font-mono text-emerald-700 dark:text-emerald-300">{buildingTotals.pf.toFixed(2)}</strong>
               </span>
-              <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={settings.includeH16InConnected}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, includeH16InConnected: e.target.checked }))
-                  }
-                  className="rounded border-slate-400 dark:border-slate-600 bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-500"
-                />
-                <span>
-                  #H16 ({getEntryWattage(DEFAULT_WATTAGE_TABLE.find((t) => t.badgeId === 'H16')!, settings)}W)
-                </span>
-              </label>
+              {socket5aEntry && (
+                <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={settings.includeH16InConnected}
+                    onChange={(e) =>
+                      setSettings((prev) => ({ ...prev, includeH16InConnected: e.target.checked }))
+                    }
+                    className="rounded border-slate-400 dark:border-slate-600 bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-500"
+                  />
+                  <span>
+                    {schema.socket5aBadge} ({getEntryWattage(socket5aEntry, settings)}W)
+                  </span>
+                </label>
+              )}
             </div>
 
             <button
@@ -847,7 +1094,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
             <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-300 dark:border-slate-800 space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] text-cyan-800 dark:text-cyan-300 font-semibold">
-                  Connected Load DF (#H05–#H15)
+                  Connected Load DF ({schema.connectedRangeLabel})
                 </span>
                 <span className="font-mono text-xs font-bold text-slate-950 dark:text-white">
                   {settings.connectedDiversityFactor.toFixed(2)}
@@ -893,7 +1140,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
             <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-300 dark:border-slate-800 space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] text-slate-800 dark:text-slate-200 font-semibold">
-                  RAW Power DF (#H17–#H21)
+                  RAW Power DF ({schema.rawEmgRangeLabel})
                 </span>
                 <span className="font-mono text-xs font-bold text-slate-950 dark:text-white">
                   {settings.rawDiversityFactor.toFixed(2)}
@@ -937,7 +1184,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
             <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-300 dark:border-slate-800 space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] text-amber-800 dark:text-amber-300 font-semibold">
-                  Emergency DF (#H17–#H21)
+                  Emergency DF ({schema.rawEmgRangeLabel})
                 </span>
                 <span className="font-mono text-xs font-bold text-amber-800 dark:text-amber-200">
                   {settings.emergencyDiversityFactor.toFixed(2)}
@@ -1066,7 +1313,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
               }`}
             >
               <Table2 className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-              <span>Wattage Table &amp; Item Load (#H05–#H21)</span>
+              <span>Wattage Table &amp; Item Load</span>
             </button>
           </div>
 
@@ -1111,7 +1358,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
                     Total Emg Load (kW)
                   </th>
                   <th className="py-2.5 px-3 font-semibold text-right text-slate-700 dark:text-slate-300">
-                    Raw #H17–#H21 (kW)
+                    Raw {schema.rawEmgRangeLabel} (kW)
                   </th>
                   <th
                     className="py-2.5 px-3 font-semibold text-right text-slate-950 dark:text-white bg-slate-200/70 dark:bg-slate-900"
@@ -1231,7 +1478,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
                     Conn. ×DF (W)
                   </th>
                   <th className="py-2.5 px-3 text-right text-sky-800 dark:text-sky-300">
-                    AC (#H22×1500×#H21)
+                    AC ({schema.acFormulaLabel})
                   </th>
                   <th className="py-2.5 px-3 text-right text-amber-800 dark:text-amber-200">
                     Emg ×DF (W)
@@ -1318,111 +1565,302 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
           </div>
         )}
 
-        {/* Tab 3: Editable Wattage Table & Item-Wise Load */}
+        {/* Tab 3: Grouped & Floor-Wise Editable Wattage Table & Item Load */}
         {activeTab === 'wattage-table' && (
-          <div className="overflow-x-auto max-h-[62vh] overflow-y-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead className="bg-slate-100 dark:bg-slate-950 text-slate-800 dark:text-slate-300 border-b border-slate-300 dark:border-slate-800 sticky top-0 z-10">
-                <tr>
-                  <th className="py-2.5 px-3 text-center w-12">Sl.</th>
-                  <th className="py-2.5 px-3">Header</th>
-                  <th className="py-2.5 px-3 min-w-[180px]">Item Description</th>
-                  <th className="py-2.5 px-3">Load Classification</th>
-                  <th className="py-2.5 px-3 text-right min-w-[115px]">Unit Wattage (W)</th>
-                  <th className="py-2.5 px-3 text-right">Raw Qty</th>
-                  <th className="py-2.5 px-3 text-right text-amber-800 dark:text-amber-300">Emg Qty</th>
-                  <th className="py-2.5 px-3 text-right">Total Qty</th>
-                  <th className="py-2.5 px-3 text-right">Connected (kW)</th>
-                  <th className="py-2.5 px-3 text-right">DF</th>
-                  <th className="py-2.5 px-3 text-right text-emerald-800 dark:text-emerald-300">Demand (kW)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
-                {itemLoadBreakdown.map((item) => {
-                  const isConnected = item.entry.group === 'connected';
-                  const isSocket5a = item.entry.group === 'socket_5a';
-                  return (
-                    <tr key={item.entry.badgeId} className="hover:bg-slate-50 dark:hover:bg-slate-800/35 transition-colors">
-                      <td className="py-2 px-3 text-center font-mono text-slate-600 dark:text-slate-400">
-                        {item.slNo}
-                      </td>
-                      <td className="py-2 px-3 font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                        {item.isAcEntry ? '#H21 · #H22' : `#${item.entry.badgeId}`}
-                      </td>
-                      <td className="py-2 px-3 font-medium text-slate-950 dark:text-white">
-                        <div>{item.entry.itemLabel}</div>
-                        {item.entry.pdfReferenceNote && (
-                          <div className="text-[10px] text-slate-600 dark:text-slate-400">
-                            {item.entry.pdfReferenceNote}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 text-[11px]">
-                        {isConnected ? (
-                          <span className="text-cyan-700 dark:text-cyan-300 font-medium">
-                            Connected Load (DF {settings.connectedDiversityFactor})
-                          </span>
-                        ) : isSocket5a ? (
-                          <span className="text-slate-600 dark:text-slate-400">
-                            5A Socket ({settings.includeH16InConnected ? 'Included' : 'Excluded'})
-                          </span>
-                        ) : (
-                          <span className="text-amber-800 dark:text-amber-300 font-medium">
-                            RAW ({settings.rawDiversityFactor}) / Emergency ({settings.emergencyDiversityFactor})
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 text-right">
-                        <div className="inline-flex items-center justify-end gap-1">
-                          <input
-                            type="number"
-                            min="0"
-                            step="any"
-                            value={item.unitW}
-                            onChange={(e) =>
-                              handleWattageOverride(item.entry.badgeId, e.target.value)
-                            }
-                            className="w-24 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-amber-500 dark:focus:border-amber-400 rounded px-2 py-1 text-right font-mono tabular-nums text-xs text-slate-950 dark:text-white focus:outline-none"
-                          />
-                          <span className="text-[10px] font-mono text-slate-600 dark:text-slate-400 w-9 text-left">
-                            {item.isAcEntry ? 'W/ton' : 'W'}
+          <div className="space-y-3 p-3 sm:p-4">
+            {/* Toolbar: View Mode Toggle + Live Schema Summary */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 w-fit">
+                <button
+                  type="button"
+                  onClick={() => setWattageViewMode('by-floor')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    wattageViewMode === 'by-floor'
+                      ? 'bg-white dark:bg-slate-800 text-slate-950 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  By Floor ({floorWiseItemLoadBreakdowns.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWattageViewMode('building')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    wattageViewMode === 'building'
+                      ? 'bg-white dark:bg-slate-800 text-slate-950 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Building Total (Grouped)
+                </button>
+              </div>
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
+                <span>Live from Inventory Table</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                  {wattageTable.length} active {wattageTable.length === 1 ? 'item' : 'items'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>Editing W/unit updates all floors</span>
+              </div>
+            </div>
+
+            {(() => {
+              const renderGroupedTable = (
+                breakdown: CompleteGroupedBreakdown,
+                keyPrefix: string,
+                totalLabel: string
+              ) => (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-100 dark:bg-slate-950 text-slate-800 dark:text-slate-300 border-b border-slate-300 dark:border-slate-800">
+                      <tr>
+                        <th className="py-2 px-3 text-center w-10">Sl.</th>
+                        <th className="py-2 px-3">ID</th>
+                        <th className="py-2 px-3 min-w-[180px]">Item Description</th>
+                        <th className="py-2 px-3">Load Classification</th>
+                        <th className="py-2 px-3 text-right min-w-[120px]">Unit Wattage</th>
+                        <th className="py-2 px-3 text-right">Raw Qty</th>
+                        <th className="py-2 px-3 text-right text-amber-800 dark:text-amber-300">Emg Qty</th>
+                        <th className="py-2 px-3 text-right">Total Qty</th>
+                        <th className="py-2 px-3 text-right">Connected (kW)</th>
+                        <th className="py-2 px-3 text-right">DF</th>
+                        <th className="py-2 px-3 text-right text-emerald-800 dark:text-emerald-300">Demand (kW)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {breakdown.groups.map((grp) => {
+                        const sec = LOAD_SECTION_META[grp.sectionKey];
+                        return (
+                          <React.Fragment key={`${keyPrefix}-${grp.sectionKey}`}>
+                            {/* Load Group Banner */}
+                            <tr className={`${sec.bannerBg} border-t border-b ${sec.bannerBorder}`}>
+                              <td colSpan={11} className="py-1.5 px-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className={`inline-flex items-center gap-1.5 text-[11px] font-bold ${sec.bannerText}`}>
+                                    {renderSectionIcon(grp.sectionKey)}
+                                    <span>{grp.label}</span>
+                                    <span className="font-normal opacity-80">
+                                      · {grp.items.length} {grp.items.length === 1 ? 'column' : 'columns'}
+                                    </span>
+                                  </div>
+                                  <div className={`font-mono tabular-nums text-[11px] font-semibold ${sec.bannerText}`}>
+                                    Qty {grp.subtotalTotalQty}
+                                    {grp.subtotalTr > 0 ? ` · ${grp.subtotalTr.toFixed(1)} TR` : ''}
+                                    {' · '}Conn {(grp.subtotalConnectedWatts / 1000).toFixed(3)} kW
+                                    {' · '}Demand {(grp.subtotalDemandWatts / 1000).toFixed(3)} kW
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+
+                            {grp.items.length === 0 ? (
+                              <tr className="border-b border-slate-200 dark:border-slate-800/80">
+                                <td colSpan={11} className="py-2.5 px-4 text-center text-[11px] text-slate-500 dark:text-slate-400 italic">
+                                  No active {grp.label} columns in Inventory Table (all columns deleted).
+                                </td>
+                              </tr>
+                            ) : (
+                              <>
+                                {grp.items.map((item) => {
+                                  const isConnected = item.entry.group === 'connected';
+                                  const isSocket5a = item.entry.group === 'socket_5a';
+                                  return (
+                                    <tr
+                                      key={`${keyPrefix}-${item.entry.fieldKey}`}
+                                      className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/35 transition-colors"
+                                    >
+                                      <td className="py-2 px-3 text-center font-mono text-slate-500 dark:text-slate-400">
+                                        {item.slNo}
+                                      </td>
+                                      <td className="py-2 px-3 whitespace-nowrap">
+                                        <span className={`inline-flex items-center px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold tabular-nums ${sec.badgeCls}`}>
+                                          {item.isAcEntry
+                                            ? `${schema.acQtyBadge} · ${schema.acTonnageBadge}`
+                                            : item.entry.badgeId}
+                                        </span>
+                                      </td>
+                                      <td className="py-2 px-3 font-medium text-slate-950 dark:text-white">
+                                        <div>{item.entry.itemLabel}</div>
+                                        {item.entry.specBadge && (
+                                          <div className="text-[10px] font-mono text-slate-600 dark:text-slate-400">
+                                            {item.entry.specBadge}
+                                          </div>
+                                        )}
+                                        {item.entry.pdfReferenceNote && (
+                                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                            {item.entry.pdfReferenceNote}
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td className="py-2 px-3 text-[11px]">
+                                        {isConnected ? (
+                                          <span className="text-cyan-700 dark:text-cyan-300 font-medium">
+                                            Connected (DF {settings.connectedDiversityFactor})
+                                          </span>
+                                        ) : isSocket5a ? (
+                                          <span className="text-slate-600 dark:text-slate-400">
+                                            5A Socket ({settings.includeH16InConnected ? 'Included' : 'Excluded'})
+                                          </span>
+                                        ) : (
+                                          <span className="text-amber-800 dark:text-amber-300 font-medium">
+                                            Raw ({settings.rawDiversityFactor}) / Emg ({settings.emergencyDiversityFactor})
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="py-2 px-3 text-right">
+                                        <div className="inline-flex items-center justify-end gap-1">
+                                          <input
+                                            type="number"
+                                            min="0"
+                                            step="any"
+                                            value={item.unitW}
+                                            onChange={(e) =>
+                                              handleWattageOverride(item.entry.fieldKey, e.target.value)
+                                            }
+                                            className="w-20 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-amber-500 dark:focus:border-amber-400 rounded px-2 py-1 text-right font-mono tabular-nums text-xs text-slate-950 dark:text-white focus:outline-none"
+                                          />
+                                          <span className="text-[10px] font-mono text-slate-600 dark:text-slate-400 w-9 text-left">
+                                            {item.isAcEntry ? 'W/ton' : 'W'}
+                                          </span>
+                                        </div>
+                                      </td>
+                                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                        <div>{item.rawQty}</div>
+                                        {item.isAcEntry && item.rawTr > 0 && (
+                                          <div className="text-[10px] text-slate-500 dark:text-slate-400">{item.rawTr.toFixed(1)} TR</div>
+                                        )}
+                                      </td>
+                                      <td className="py-2 px-3 text-right font-mono tabular-nums text-amber-800 dark:text-amber-300">
+                                        <div>{item.emergencyQty}</div>
+                                        {item.isAcEntry && item.emergencyTr > 0 && (
+                                          <div className="text-[10px] text-amber-700 dark:text-amber-200/80">
+                                            {item.emergencyTr.toFixed(1)} TR
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-slate-950 dark:text-white">
+                                        <div>{item.totalQty}</div>
+                                        {item.isAcEntry && item.totalTr > 0 && (
+                                          <div className="text-[10px] text-cyan-700 dark:text-cyan-300">{item.totalTr.toFixed(1)} TR</div>
+                                        )}
+                                      </td>
+                                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                        {(item.connectedWatts / 1000).toFixed(3)}
+                                      </td>
+                                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                                        {item.dfDisplay}
+                                      </td>
+                                      <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
+                                        {(item.demandWatts / 1000).toFixed(3)}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+
+                                {/* Group Subtotal Row */}
+                                <tr className={`${sec.subtotalBg} border-b ${sec.bannerBorder} font-mono tabular-nums text-[11px]`}>
+                                  <td colSpan={5} className={`py-1.5 px-3 font-sans font-bold ${sec.bannerText}`}>
+                                    {grp.label} Subtotal
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right font-semibold text-slate-800 dark:text-slate-200">
+                                    {grp.subtotalRawQty}
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right font-semibold text-amber-800 dark:text-amber-300">
+                                    {grp.subtotalEmergencyQty}
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right font-bold text-slate-950 dark:text-white">
+                                    {grp.subtotalTotalQty}
+                                    {grp.subtotalTr > 0 ? ` (${grp.subtotalTr.toFixed(1)} TR)` : ''}
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right font-bold text-slate-900 dark:text-slate-100">
+                                    {(grp.subtotalConnectedWatts / 1000).toFixed(3)}
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right text-slate-500">–</td>
+                                  <td className="py-1.5 px-3 text-right font-bold text-emerald-700 dark:text-emerald-300">
+                                    {(grp.subtotalDemandWatts / 1000).toFixed(3)}
+                                  </td>
+                                </tr>
+                              </>
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
+                    </tbody>
+                    <tfoot className="bg-slate-100 dark:bg-slate-950 border-t-2 border-slate-300 dark:border-slate-700 font-mono tabular-nums">
+                      <tr>
+                        <td colSpan={8} className="py-2 px-3 font-sans font-bold text-xs text-slate-950 dark:text-white uppercase tracking-wider">
+                          {totalLabel}
+                          {breakdown.grandTotalTr > 0 && (
+                            <span className="ml-2 font-mono text-[11px] text-cyan-700 dark:text-cyan-300 normal-case">
+                              · {breakdown.grandTotalTr.toFixed(2)} TR AC
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right font-bold text-xs text-slate-950 dark:text-white">
+                          {(breakdown.grandConnectedWatts / 1000).toFixed(3)}
+                        </td>
+                        <td className="py-2 px-3 text-right text-[10px] text-slate-500">kW</td>
+                        <td className="py-2 px-3 text-right font-bold text-xs text-emerald-700 dark:text-emerald-300">
+                          {(breakdown.grandDemandWatts / 1000).toFixed(3)}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              );
+
+              if (wattageViewMode === 'building') {
+                return (
+                  <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                    {renderGroupedTable(
+                      buildingGroupedItemLoad,
+                      'bldg',
+                      floorFilter === 'ALL'
+                        ? 'Building Grand Total'
+                        : `${floorFilter} Total`
+                    )}
+                  </div>
+                );
+              }
+
+              if (floorWiseItemLoadBreakdowns.length === 0) {
+                return (
+                  <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                    No rooms found in Inventory Table.
+                  </div>
+                );
+              }
+
+              return (
+                <div className="space-y-4">
+                  {floorWiseItemLoadBreakdowns.map(({ floorName, roomCount, areaSqm, theme, breakdown }) => (
+                    <div
+                      key={`wattage-floor-${floorName}`}
+                      className={`border ${theme.bannerBorder} rounded-xl overflow-hidden`}
+                    >
+                      <div className={`${theme.bannerBg} px-3.5 py-2 border-b ${theme.bannerBorder} flex flex-wrap items-center justify-between gap-2`}>
+                        <div className="inline-flex items-center gap-2">
+                          <span className={`w-2.5 h-2.5 rounded-sm shrink-0 ${theme.swatch}`} aria-hidden="true" />
+                          <span className={`text-sm font-bold ${theme.bannerText}`}>{floorName}</span>
+                          <span className={`text-xs font-mono tabular-nums ${theme.bannerMetaText}`}>
+                            {roomCount} {roomCount === 1 ? 'room' : 'rooms'} · {areaSqm.toFixed(2)} m²
                           </span>
                         </div>
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                        <div>{item.rawQty}</div>
-                        {item.isAcEntry && item.rawTr > 0 && (
-                          <div className="text-[10px] text-slate-600 dark:text-slate-400">{item.rawTr.toFixed(1)} TR</div>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-amber-800 dark:text-amber-300">
-                        <div>{item.emergencyQty}</div>
-                        {item.isAcEntry && item.emergencyTr > 0 && (
-                          <div className="text-[10px] text-amber-700 dark:text-amber-200/80">
-                            {item.emergencyTr.toFixed(1)} TR
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-slate-950 dark:text-white">
-                        <div>{item.totalQty}</div>
-                        {item.isAcEntry && item.totalTr > 0 && (
-                          <div className="text-[10px] text-cyan-700 dark:text-cyan-300">{item.totalTr.toFixed(1)} TR</div>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                        {(item.connectedWatts / 1000).toFixed(3)}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                        {item.dfDisplay}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
-                        {(item.demandWatts / 1000).toFixed(3)}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                        <div className={`text-xs font-mono tabular-nums font-semibold ${theme.bannerText}`}>
+                          Connected {(breakdown.grandConnectedWatts / 1000).toFixed(3)} kW · Demand {(breakdown.grandDemandWatts / 1000).toFixed(3)} kW
+                        </div>
+                      </div>
+                      {renderGroupedTable(
+                        breakdown,
+                        `flr-${floorName}`,
+                        `${floorName} Total`
+                      )}
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>
@@ -1436,7 +1874,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
               <span>Floor-Wise Separated Inventory Tables</span>
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Submitted inventory split by floor with column totals (<code className="font-mono text-emerald-700 dark:text-emerald-300">#H05–#H22</code>) and per-room connected, RAW, emergency &amp; demand loads.
+              Submitted inventory split by floor with live grouped IDs (<code className="font-mono text-emerald-700 dark:text-emerald-300">{schema.lightRange}</code>, <code className="font-mono text-emerald-700 dark:text-emerald-300">{schema.fanRange}</code>, <code className="font-mono text-emerald-700 dark:text-emerald-300">{schema.socketRange}</code>, <code className="font-mono text-emerald-700 dark:text-emerald-300">{schema.acRange}</code>) and per-room connected, RAW, emergency &amp; demand loads.
             </p>
           </div>
 
@@ -1521,21 +1959,9 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
                     <table className="w-full text-left text-xs border-collapse">
                       <thead className="bg-slate-100 dark:bg-slate-950/95 text-slate-800 dark:text-slate-300 border-b border-slate-300 dark:border-slate-800 sticky top-0 z-10">
                         <tr>
-                          {FLOOR_INV_COLS.map((col) => {
-                            const isConn = [
-                              'H05',
-                              'H06',
-                              'H07',
-                              'H08',
-                              'H09',
-                              'H10',
-                              'H11',
-                              'H12',
-                              'H13',
-                              'H14',
-                              'H15',
-                            ].includes(col.badgeId);
-                            const isRawEmg = RAW_EMG_KEYS.has(col.key);
+                          {floorInvCols.map((col) => {
+                            const isConn = col.group === 'light' || col.group === 'fan';
+                            const isRawEmg = rawEmgKeys.has(col.key);
                             return (
                               <th
                                 key={col.id}
@@ -1588,7 +2014,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80 font-mono tabular-nums">
                         {grp.entries.map(({ row, calc, floorSlNo }) => (
                           <tr key={row.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/35 transition-colors">
-                            {FLOOR_INV_COLS.map((col) => {
+                            {floorInvCols.map((col) => {
                               if (col.key === 'slNo') {
                                 return (
                                   <td
@@ -1610,12 +2036,14 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
                                 );
                               }
 
-                              const rawVal = row[col.key] || '';
+                              const rawVal = getRowCellValue(row, col.key);
                               const num = nQty(rawVal);
-                              const isRawEmg = RAW_EMG_KEYS.has(col.key);
+                              const isRawEmg = rawEmgKeys.has(col.key);
+                              const stored = row.powerSources?.[col.key];
                               const isEmg =
                                 isRawEmg &&
-                                row.powerSources?.[col.key as RawEmergencyColumnKey] === 'emergency';
+                                (stored === 'emergency' ||
+                                  (!stored && col.defaultPowerSource === 'emergency'));
 
                               return (
                                 <td
@@ -1656,7 +2084,7 @@ export const BuildingLoadCalculation: React.FC<BuildingLoadCalculationProps> = (
 
                       <tfoot className="bg-slate-100 dark:bg-slate-950 border-t-2 border-slate-300 dark:border-slate-700 font-mono tabular-nums font-bold">
                         <tr>
-                          {FLOOR_INV_COLS.map((col) => {
+                          {floorInvCols.map((col) => {
                             if (col.key === 'slNo') {
                               return (
                                 <td

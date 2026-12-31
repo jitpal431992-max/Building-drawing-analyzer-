@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Plus,
   Trash2,
@@ -20,9 +20,18 @@ import {
   ThermometerSnowflake,
   Layers,
   Zap,
+  Compass,
+  Undo2,
+  X,
+  Lightbulb,
+  Fan,
+  Plug,
+  Wind,
 } from 'lucide-react';
 import {
   InventoryColumn,
+  InventoryColumnGroup,
+  InventoryLoadGroup,
   InventoryRow,
   PowerSourceType,
   RawEmergencyColumnKey,
@@ -31,12 +40,12 @@ import {
 import {
   DEFAULT_LUX_SETTINGS,
   IS_3646_LUX_REFERENCES,
-  LIGHTING_FIXTURE_KEYS,
-  LIGHTING_FIXTURE_OPTIONS,
   LightingFixtureKey,
   LuxCalculationSettings,
   applyLuxLightsToRow,
   computeRowLux,
+  getFixtureLumens,
+  getLightingFixtureOptions,
   getLuxReferenceById,
   resolveLuxReferenceId,
 } from '../data/luxLevels';
@@ -51,115 +60,151 @@ import {
 } from '../data/hvacStandards';
 import { FLOOR_OPTIONS } from '../data/wattageTable';
 import {
+  GROUP_ORDER,
   INVENTORY_COLUMNS,
+  LOAD_GROUP_META,
   STORAGE_KEY_INVENTORY,
   createEmptyRow,
+  formatBadgeRange,
+  getEffectiveColumnLumens,
+  getRowCellValue,
+  setRowCellValue,
 } from '../data/inventorySchema';
+import {
+  AddInventoryColumnInput,
+  DeleteColumnResult,
+  useInventorySchema,
+} from '../context/InventorySchemaContext';
 import { LuxReferenceModal } from './LuxReferenceModal';
 import { LuxCategoryDropdown } from './LuxCategoryDropdown';
 import { CoolingLoadChartSection } from './CoolingLoadChartSection';
+import { AddColumnModal } from './AddColumnModal';
+import {
+  STORAGE_KEY_SYNCED_ROOMS,
+  type SyncedFloorPlanRoom,
+} from '../plane-tracer/syncTypes';
+import { getFloorColorTheme, sortFloorsByBuildingOrder } from '../utils/floorTheme';
+
+const SEL_COL_PX = 44;
+const ORDER_COL_PX = 68;
+const CORE_COL_WIDTH_PX: Record<string, number> = {
+  slNo: 56,
+  floor: 148,
+  room: 164,
+  sqmt: 88,
+  sqft: 92,
+};
+const FROZEN_EDGE_SHADOW =
+  'shadow-[4px_0_10px_-4px_rgba(15,23,42,0.18)] dark:shadow-[4px_0_12px_-4px_rgba(0,0,0,0.6)]';
 
 export { STORAGE_KEY_INVENTORY, INVENTORY_COLUMNS, createEmptyRow };
 
 const STORAGE_KEY_LUX_SETTINGS = 'dsr_inventory_lux_settings_v1';
 const STORAGE_KEY_HVAC_SETTINGS = 'dsr_inventory_hvac_settings_v1';
-const STORAGE_KEY_VISIBLE_COLS = 'dsr_inventory_visible_cols_v3';
+const STORAGE_KEY_VISIBLE_COLS = 'dsr_inventory_visible_cols_v4';
 
-type LuxColumnId =
-  | 'inv_hdr_lux_category'
-  | 'inv_hdr_target_lux'
-  | 'inv_hdr_req_lumens'
-  | 'inv_hdr_installed_lux'
-  | 'inv_hdr_lux_status';
+const GROUP_DISPLAY_LABEL: Record<InventoryColumnGroup, string> = {
+  core: 'Core & Area',
+  lux: 'Lux Calc (IS:3646)',
+  hvac: 'CFM & Cooling Load',
+  light: 'Light Load',
+  fan: 'Fan Load',
+  socket: 'Socket Load',
+  ac: 'AC',
+};
 
-type HvacColumnId =
-  | 'inv_hdr_ac_required'
-  | 'inv_hdr_cfm_vent'
-  | 'inv_hdr_cooling_load';
+const GROUP_HEADER_SURFACE: Record<InventoryColumnGroup, string> = {
+  core: 'bg-slate-200/80 dark:bg-slate-900 text-slate-900 dark:text-slate-100',
+  lux: 'bg-amber-100/90 dark:bg-amber-950/60 text-amber-950 dark:text-amber-200',
+  hvac: 'bg-cyan-100/90 dark:bg-cyan-950/60 text-cyan-950 dark:text-cyan-200',
+  light: 'bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200',
+  fan: 'bg-teal-100/85 dark:bg-teal-950/50 text-teal-950 dark:text-teal-200',
+  socket: 'bg-indigo-100/85 dark:bg-indigo-950/50 text-indigo-950 dark:text-indigo-200',
+  ac: 'bg-sky-100/85 dark:bg-sky-950/50 text-sky-950 dark:text-sky-200',
+};
 
-interface SelectableColumnMeta {
-  id: string;
-  badgeId: string;
-  label: string;
-  group:
-    | 'Core & Area'
-    | 'Lux Calc (IS:3646)'
-    | 'CFM, Vent & Cooling Load'
-    | 'Lights'
-    | 'Fans & Exhaust'
-    | 'Sockets & Power'
-    | 'AC';
-  isLux?: boolean;
-  isHvac?: boolean;
+const GROUP_COL_SUB_BG: Record<InventoryColumnGroup, string> = {
+  core: 'bg-slate-100 dark:bg-slate-950',
+  lux: 'bg-amber-50 dark:bg-amber-950/25',
+  hvac: 'bg-cyan-50 dark:bg-cyan-950/25',
+  light: 'bg-amber-50/40 dark:bg-amber-950/15',
+  fan: 'bg-teal-50/50 dark:bg-teal-950/15',
+  socket: 'bg-indigo-50/45 dark:bg-indigo-950/15',
+  ac: 'bg-sky-50/50 dark:bg-sky-950/15',
+};
+
+const GROUP_BADGE_STYLE: Record<InventoryColumnGroup, string> = {
+  core:
+    'bg-emerald-100 dark:bg-emerald-950/90 text-emerald-800 dark:text-emerald-400 border-emerald-300 dark:border-emerald-500/30',
+  lux:
+    'bg-amber-100 dark:bg-amber-950/90 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-500/40',
+  hvac:
+    'bg-cyan-100 dark:bg-cyan-950/90 text-cyan-800 dark:text-cyan-300 border-cyan-300 dark:border-cyan-500/40',
+  light:
+    'bg-amber-100 dark:bg-amber-950/90 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-500/40',
+  fan:
+    'bg-teal-100 dark:bg-teal-950/90 text-teal-800 dark:text-teal-300 border-teal-300 dark:border-teal-500/40',
+  socket:
+    'bg-indigo-100 dark:bg-indigo-950/90 text-indigo-800 dark:text-indigo-300 border-indigo-300 dark:border-indigo-500/40',
+  ac:
+    'bg-sky-100 dark:bg-sky-950/90 text-sky-800 dark:text-sky-300 border-sky-300 dark:border-sky-500/40',
+};
+
+const GROUP_ADD_BTN_STYLE: Record<InventoryLoadGroup, string> = {
+  light:
+    'bg-white/90 hover:bg-amber-100 dark:bg-slate-900/90 dark:hover:bg-amber-900/50 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-500/40',
+  fan:
+    'bg-white/90 hover:bg-teal-100 dark:bg-slate-900/90 dark:hover:bg-teal-900/50 text-teal-900 dark:text-teal-200 border-teal-300 dark:border-teal-500/40',
+  socket:
+    'bg-white/90 hover:bg-indigo-100 dark:bg-slate-900/90 dark:hover:bg-indigo-900/50 text-indigo-900 dark:text-indigo-200 border-indigo-300 dark:border-indigo-500/40',
+  ac:
+    'bg-white/90 hover:bg-sky-100 dark:bg-slate-900/90 dark:hover:bg-sky-900/50 text-sky-900 dark:text-sky-200 border-sky-300 dark:border-sky-500/40',
+};
+
+const LOAD_GROUP_ICON: Record<InventoryLoadGroup, React.ReactNode> = {
+  light: <Lightbulb className="w-3 h-3 shrink-0" />,
+  fan: <Fan className="w-3 h-3 shrink-0" />,
+  socket: <Plug className="w-3 h-3 shrink-0" />,
+  ac: <Wind className="w-3 h-3 shrink-0" />,
+};
+
+const LOAD_GROUPS: InventoryLoadGroup[] = ['light', 'fan', 'socket', 'ac'];
+
+function getColumnSpecSubLabel(col: InventoryColumn): string | null {
+  if (col.group === 'light') {
+    const parts: string[] = [];
+    if (col.mountingType) parts.push(col.mountingType);
+    if (col.isCustom && col.defaultWattage) parts.push(`${col.defaultWattage}W`);
+    if (col.lumenPerWatt) parts.push(`${col.lumenPerWatt} lm/W`);
+    return parts.join(' · ') || null;
+  }
+  if (col.group === 'fan') {
+    const parts: string[] = [];
+    if (col.diameterMm) parts.push(`${col.diameterMm}mm`);
+    if (col.airDeliveryCfm) parts.push(`${Math.round(col.airDeliveryCfm).toLocaleString()} CFM`);
+    return parts.join(' · ') || null;
+  }
+  if (col.group === 'socket') {
+    if (col.defaultWattage) return `${col.defaultWattage}W`;
+    return null;
+  }
+  if (col.group === 'ac') {
+    if (col.key === 'noOfAc') return 'Qty (W/ton)';
+    if (col.key === 'tonnage') return 'TR Rating';
+    if (col.defaultWattage) return `${col.defaultWattage}W`;
+    return null;
+  }
+  return null;
 }
 
-const LUX_COLUMN_DEFS: { id: LuxColumnId; badgeId: string; label: string }[] = [
-  { id: 'inv_hdr_lux_category', badgeId: 'H23', label: 'Lux Room Category (IS:3646)' },
-  { id: 'inv_hdr_target_lux', badgeId: 'H24', label: 'Target Lux (lx)' },
-  { id: 'inv_hdr_req_lumens', badgeId: 'H25', label: 'Req. Lumens (Area)' },
-  { id: 'inv_hdr_installed_lux', badgeId: 'H26', label: 'Achieved Lux / lm' },
-  { id: 'inv_hdr_lux_status', badgeId: 'H27', label: 'Lux Gap / Status' },
-];
-
-const HVAC_COLUMN_DEFS: { id: HvacColumnId; badgeId: string; label: string }[] = [
-  { id: 'inv_hdr_ac_required', badgeId: 'H28', label: 'AC Required?' },
-  { id: 'inv_hdr_cfm_vent', badgeId: 'H29', label: 'Room CFM & Vent Mode' },
-  { id: 'inv_hdr_cooling_load', badgeId: 'H30', label: 'Cooling Load (TR / BTU)' },
-];
-
-const SELECTABLE_COLUMNS: SelectableColumnMeta[] = [
-  ...INVENTORY_COLUMNS.slice(0, 5).map((c) => ({
-    id: c.id,
-    badgeId: c.badgeId,
-    label: c.label,
-    group: 'Core & Area' as const,
-  })),
-  ...LUX_COLUMN_DEFS.map((c) => ({
-    id: c.id,
-    badgeId: c.badgeId,
-    label: c.label,
-    group: 'Lux Calc (IS:3646)' as const,
-    isLux: true,
-  })),
-  ...HVAC_COLUMN_DEFS.map((c) => ({
-    id: c.id,
-    badgeId: c.badgeId,
-    label: c.label,
-    group: 'CFM, Vent & Cooling Load' as const,
-    isHvac: true,
-  })),
-  ...INVENTORY_COLUMNS.slice(5).map((c) => {
-    let group: SelectableColumnMeta['group'] = 'Lights';
-    if (['H10', 'H11', 'H12', 'H13', 'H14'].includes(c.badgeId)) group = 'Fans & Exhaust';
-    else if (['H16', 'H17', 'H18', 'H19', 'H20'].includes(c.badgeId)) group = 'Sockets & Power';
-    else if (['H21', 'H22'].includes(c.badgeId)) group = 'AC';
-    return {
-      id: c.id,
-      badgeId: c.badgeId,
-      label: c.label,
-      group,
-    };
-  }),
-];
-
-const ALL_COLUMN_IDS = SELECTABLE_COLUMNS.map((c) => c.id);
-
-const RAW_EMERGENCY_KEYS: RawEmergencyColumnKey[] = [
-  'socket2x5a',
-  'socket20a',
-  'computerBoard',
-  'socket3x20a',
-  'noOfAc',
-];
-
-const RAW_EMERGENCY_KEY_SET = new Set<string>(RAW_EMERGENCY_KEYS);
-
-function isRawEmergencyKey(key: string): key is RawEmergencyColumnKey {
-  return RAW_EMERGENCY_KEY_SET.has(key);
-}
-
-function getRowPowerSource(row: InventoryRow, key: RawEmergencyColumnKey): PowerSourceType {
-  return row.powerSources?.[key] === 'emergency' ? 'emergency' : 'raw';
+function getRowPowerSource(
+  row: InventoryRow,
+  key: string,
+  col?: InventoryColumn
+): PowerSourceType {
+  const stored = row.powerSources?.[key];
+  if (stored === 'emergency' || stored === 'raw') return stored;
+  return col?.defaultPowerSource === 'emergency' ? 'emergency' : 'raw';
 }
 
 const MANUAL_ONLY_FIELDS = new Set<string>([
@@ -172,29 +217,6 @@ const MANUAL_ONLY_FIELDS = new Set<string>([
   'tonnage',
 ]);
 
-function applyHvacSyncToRow(row: InventoryRow, settings: HvacDesignSettings): InventoryRow {
-  const calc = computeRowHvac(row, settings);
-  if (calc.areaSqm <= 0) {
-    return {
-      ...row,
-      noOfAc: calc.acEnabled ? row.noOfAc : '0',
-      tonnage: calc.acEnabled ? row.tonnage : '0',
-    };
-  }
-  return {
-    ...row,
-    ceilingFan1200: String(calc.recH10),
-    ceilingFan1400: String(calc.recH11),
-    wallFan400: String(calc.recH12),
-    exhaustFan225: String(calc.recH13),
-    exhaustFan300: String(calc.recH14),
-    noOfAc: String(calc.recNoOfAc),
-    tonnage: calc.acEnabled ? String(calc.recTonnage) : '0',
-  };
-}
-
-const LIGHTING_FIXTURE_KEY_SET = new Set<string>(LIGHTING_FIXTURE_KEYS);
-
 const INITIAL_ROWS: InventoryRow[] = [
   createEmptyRow('Ground Floor'),
   createEmptyRow('Ground Floor'),
@@ -206,6 +228,10 @@ interface InventoryTableProps {
   onRowsChange?: React.Dispatch<React.SetStateAction<InventoryRow[]>>;
   onSubmitInventory?: () => void;
   onProceedToNext: () => void;
+  onSyncFromFloorPlan?: (
+    rooms: SyncedFloorPlanRoom[],
+    mode: 'smart' | 'replace' | 'append'
+  ) => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -214,15 +240,42 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
   onRowsChange,
   onSubmitInventory,
   onProceedToNext,
+  onSyncFromFloorPlan,
   onNotify,
 }) => {
+  const {
+    persisted,
+    schema,
+    addColumn,
+    deleteColumn,
+    undoLastDelete,
+    restoreDefaults,
+  } = useInventorySchema();
+
+  const floorPlanRooms = useMemo<SyncedFloorPlanRoom[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_SYNCED_ROOMS);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return [];
+  }, []);
+
   const [internalRows, setInternalRows] = useState<InventoryRow[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_INVENTORY);
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed.map((r: InventoryRow) => ({ ...r, floor: r.floor || 'Ground Floor' }));
+          return parsed.map((r: InventoryRow) => ({
+            ...r,
+            floor: r.floor || 'Ground Floor',
+            customValues: r.customValues || {},
+          }));
         }
       }
     } catch (e) {
@@ -270,21 +323,72 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
   const [exportVisibleOnly, setExportVisibleOnly] = useState(true);
   const [isLuxRefModalOpen, setIsLuxRefModalOpen] = useState(false);
 
+  // Add Column Modal & Delete Undo Toast state
+  const [addModalGroup, setAddModalGroup] = useState<InventoryLoadGroup | null>(null);
+  const [showRestorePrompt, setShowRestorePrompt] = useState(false);
+  const [undoToast, setUndoToast] = useState<DeleteColumnResult | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
+
+  const allSchemaColumnIds = useMemo(() => schema.allCols.map((c) => c.id), [schema]);
+  const powerToggleKeySet = useMemo(
+    () => new Set(schema.powerToggleCols.map((c) => c.key)),
+    [schema]
+  );
+  const lightKeySet = useMemo(
+    () => new Set(schema.lightCols.map((c) => c.key)),
+    [schema]
+  );
+  const lightingFixtureOptions = useMemo(
+    () => getLightingFixtureOptions(schema),
+    [schema]
+  );
+
   const [visibleColumnIds, setVisibleColumnIds] = useState<Set<string>>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_VISIBLE_COLS);
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          const valid = parsed.filter((id) => ALL_COLUMN_IDS.includes(id));
+          const validSet = new Set(schema.allCols.map((c) => c.id));
+          const valid = parsed.filter((id) => typeof id === 'string' && validSet.has(id));
           if (valid.length > 0) return new Set(valid);
         }
       }
     } catch (e) {
       console.error('Failed to load visible columns:', e);
     }
-    return new Set(ALL_COLUMN_IDS);
+    return new Set(schema.allCols.map((c) => c.id));
   });
+
+  // Track previous column IDs so newly added or restored columns automatically become visible
+  const prevSchemaIdsRef = useRef<Set<string>>(new Set(allSchemaColumnIds));
+  useEffect(() => {
+    const prev = prevSchemaIdsRef.current;
+    const addedIds = allSchemaColumnIds.filter((id) => !prev.has(id));
+    const currentSet = new Set(allSchemaColumnIds);
+    const removedAny = Array.from(prev).some((id) => !currentSet.has(id));
+    prevSchemaIdsRef.current = currentSet;
+
+    if (addedIds.length > 0 || removedAny) {
+      setVisibleColumnIds((visPrev) => {
+        const next = new Set<string>();
+        visPrev.forEach((id) => {
+          if (currentSet.has(id)) next.add(id);
+        });
+        addedIds.forEach((id) => next.add(id));
+        if (next.size === 0 && allSchemaColumnIds.length > 0) {
+          next.add(allSchemaColumnIds[0]);
+        }
+        return next;
+      });
+    }
+  }, [allSchemaColumnIds]);
+
+  useEffect(() => {
+    return () => {
+      if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (propRows !== undefined) return;
@@ -319,6 +423,80 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     }
   }, [visibleColumnIds]);
 
+  const applyHvacSyncToRow = (row: InventoryRow, settings: HvacDesignSettings): InventoryRow => {
+    const calc = computeRowHvac(row, settings, schema);
+    if (calc.areaSqm <= 0) {
+      return {
+        ...row,
+        noOfAc: calc.acEnabled ? row.noOfAc : '0',
+        tonnage: calc.acEnabled ? row.tonnage : '0',
+      };
+    }
+    return {
+      ...row,
+      ceilingFan1200: String(calc.recH10),
+      ceilingFan1400: String(calc.recH11),
+      wallFan400: String(calc.recH12),
+      exhaustFan225: String(calc.recH13),
+      exhaustFan300: String(calc.recH14),
+      noOfAc: String(calc.recNoOfAc),
+      tonnage: calc.acEnabled ? String(calc.recTonnage) : '0',
+    };
+  };
+
+  // Column add / delete / undo / restore handlers
+  const handleAddColumnConfirm = (input: AddInventoryColumnInput) => {
+    const created = addColumn(input);
+    setVisibleColumnIds((prev) => new Set([...prev, `inv_hdr_${created.key}`]));
+    onNotify?.(
+      `Added ${created.badgeId} (${input.label}) in ${LOAD_GROUP_META[input.group].label}. IDs updated across all views.`
+    );
+  };
+
+  const handleDeleteColumn = (col: InventoryColumn) => {
+    const result = deleteColumn(col.key);
+    if (!result) return;
+    if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+    setUndoToast(result);
+    undoTimerRef.current = window.setTimeout(() => {
+      setUndoToast(null);
+    }, 7000);
+    onNotify?.(
+      `Removed ${result.badgeId} (${result.label}). Remaining ${LOAD_GROUP_META[result.group].label} columns renumbered.`
+    );
+  };
+
+  const handleUndoDelete = () => {
+    const restored = undoLastDelete();
+    if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+    setUndoToast(null);
+    if (restored) {
+      onNotify?.(`Restored ${restored.label} in ${LOAD_GROUP_META[restored.group].label}.`);
+    }
+  };
+
+  const handleRestoreDefaultsTrigger = () => {
+    if (persisted.customColumns.length > 0) {
+      setShowRestorePrompt(true);
+      return;
+    }
+    restoreDefaults({ keepCustom: false });
+    setShowRestorePrompt(false);
+    setUndoToast(null);
+    onNotify?.('Restored all default inventory columns.');
+  };
+
+  const handleRestoreDefaultsConfirm = (keepCustom: boolean) => {
+    restoreDefaults({ keepCustom });
+    setShowRestorePrompt(false);
+    setUndoToast(null);
+    onNotify?.(
+      keepCustom
+        ? 'Restored default columns and kept your custom columns.'
+        : 'Restored default columns and cleared custom columns.'
+    );
+  };
+
   const toggleColumnVisibility = (colId: string) => {
     setVisibleColumnIds((prev) => {
       const next = new Set(prev);
@@ -336,20 +514,23 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
   };
 
   const applyColumnPreset = (ids: string[], label: string) => {
-    setVisibleColumnIds(new Set(ids));
-    onNotify?.(`Column preset applied: ${label} (${ids.length} columns)`);
+    const valid = ids.filter((id) => schema.byId[id]);
+    if (valid.length === 0) return;
+    setVisibleColumnIds(new Set(valid));
+    onNotify?.(`Column preset applied: ${label} (${valid.length} columns)`);
   };
 
-  const toggleColumnGroup = (group: SelectableColumnMeta['group']) => {
-    const groupIds = SELECTABLE_COLUMNS.filter((c) => c.group === group).map((c) => c.id);
+  const toggleColumnGroup = (group: InventoryColumnGroup) => {
+    const groupIds = schema.getGroupCols(group).map((c) => c.id);
+    if (groupIds.length === 0) return;
     const allInGroupVisible = groupIds.every((id) => visibleColumnIds.has(id));
     setVisibleColumnIds((prev) => {
       const next = new Set(prev);
       if (allInGroupVisible) {
         groupIds.forEach((id) => next.delete(id));
         if (next.size === 0) {
-          next.add('inv_hdr_sl_no');
-          next.add('inv_hdr_room');
+          if (schema.byId['inv_hdr_sl_no']) next.add('inv_hdr_sl_no');
+          if (schema.byId['inv_hdr_room']) next.add('inv_hdr_room');
         }
       } else {
         groupIds.forEach((id) => next.add(id));
@@ -359,47 +540,131 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
   };
 
   const visibleCoreCols = useMemo(
-    () => INVENTORY_COLUMNS.slice(0, 5).filter((c) => visibleColumnIds.has(c.id)),
-    [visibleColumnIds]
+    () => schema.coreCols.filter((c) => visibleColumnIds.has(c.id)),
+    [schema, visibleColumnIds]
   );
   const visibleLuxCols = useMemo(
-    () => LUX_COLUMN_DEFS.filter((c) => visibleColumnIds.has(c.id)),
-    [visibleColumnIds]
+    () => schema.luxCols.filter((c) => visibleColumnIds.has(c.id)),
+    [schema, visibleColumnIds]
   );
   const visibleHvacCols = useMemo(
-    () => HVAC_COLUMN_DEFS.filter((c) => visibleColumnIds.has(c.id)),
-    [visibleColumnIds]
+    () => schema.hvacCols.filter((c) => visibleColumnIds.has(c.id)),
+    [schema, visibleColumnIds]
   );
-  const visibleRemainingCols = useMemo(
-    () => INVENTORY_COLUMNS.slice(5).filter((c) => visibleColumnIds.has(c.id)),
-    [visibleColumnIds]
+  const visibleLightCols = useMemo(
+    () => schema.lightCols.filter((c) => visibleColumnIds.has(c.id)),
+    [schema, visibleColumnIds]
+  );
+  const visibleFanCols = useMemo(
+    () => schema.fanCols.filter((c) => visibleColumnIds.has(c.id)),
+    [schema, visibleColumnIds]
+  );
+  const visibleSocketCols = useMemo(
+    () => schema.socketCols.filter((c) => visibleColumnIds.has(c.id)),
+    [schema, visibleColumnIds]
+  );
+  const visibleAcCols = useMemo(
+    () => schema.acCols.filter((c) => visibleColumnIds.has(c.id)),
+    [schema, visibleColumnIds]
   );
 
-  const presentFloors = useMemo(() => {
-    const present = new Set<string>(rows.map((r) => r.floor || 'Ground Floor'));
-    const ordered: string[] = [];
-    for (const f of FLOOR_OPTIONS) {
-      if (present.has(f)) {
-        ordered.push(f);
-        present.delete(f);
-      }
+  const visibleLoadCols = useMemo(
+    () => [...visibleLightCols, ...visibleFanCols, ...visibleSocketCols, ...visibleAcCols],
+    [visibleLightCols, visibleFanCols, visibleSocketCols, visibleAcCols]
+  );
+
+  const getVisibleColsForGroup = (group: InventoryColumnGroup): InventoryColumn[] => {
+    switch (group) {
+      case 'core':
+        return visibleCoreCols;
+      case 'lux':
+        return visibleLuxCols;
+      case 'hvac':
+        return visibleHvacCols;
+      case 'light':
+        return visibleLightCols;
+      case 'fan':
+        return visibleFanCols;
+      case 'socket':
+        return visibleSocketCols;
+      case 'ac':
+        return visibleAcCols;
     }
-    for (const extra of present) ordered.push(extra);
-    return ordered;
-  }, [rows]);
+  };
+
+  // For deleted (0-column) load groups, render a 1-col empty placeholder so users can add/restore directly in place
+  const emptyLoadGroupCount = LOAD_GROUPS.filter((g) => schema.getGroupCols(g).length === 0).length;
+  const totalRenderedDataCols =
+    visibleCoreCols.length +
+    visibleLuxCols.length +
+    visibleHvacCols.length +
+    visibleLoadCols.length +
+    emptyLoadGroupCount;
+
+  const presentFloors = useMemo(
+    () => sortFloorsByBuildingOrder(rows.map((r) => r.floor || 'Ground Floor')),
+    [rows]
+  );
+
+  // Exact cumulative pixel left-offsets for pinned left columns (Selection, Order, visible Core & Area)
+  const coreStickyLayout = useMemo(() => {
+    const leftMap: Record<string, number> = {};
+    const widthMap: Record<string, number> = {};
+    let cursor = SEL_COL_PX + ORDER_COL_PX;
+    for (const col of visibleCoreCols) {
+      const w = CORE_COL_WIDTH_PX[col.key] ?? 110;
+      leftMap[col.key] = cursor;
+      widthMap[col.key] = w;
+      cursor += w;
+    }
+    const lastKey =
+      visibleCoreCols.length > 0 ? visibleCoreCols[visibleCoreCols.length - 1].key : null;
+    return {
+      leftMap,
+      widthMap,
+      lastKey,
+      totalWidth: cursor,
+      totalPinnedCols: 2 + visibleCoreCols.length,
+    };
+  }, [visibleCoreCols]);
+
+  // Floor-grouped rows in standard building order with sequential display serial numbers
+  const floorGroups = useMemo(() => {
+    const filteredFloors =
+      floorFilter === 'ALL'
+        ? presentFloors
+        : presentFloors.includes(floorFilter)
+        ? [floorFilter]
+        : [];
+    let displaySl = 0;
+    return filteredFloors
+      .map((floorName) => {
+        const entries = rows
+          .map((row, origIdx) => ({ row, origIdx }))
+          .filter(({ row }) => (row.floor || 'Ground Floor') === floorName)
+          .map((entry) => {
+            displaySl += 1;
+            return { ...entry, displaySl };
+          });
+        const theme = getFloorColorTheme(floorName);
+        return { floorName, entries, theme };
+      })
+      .filter((g) => g.entries.length > 0);
+  }, [rows, floorFilter, presentFloors]);
 
   const displayedRowEntries = useMemo(() => {
-    return rows
-      .map((row, origIdx) => ({ row, origIdx }))
-      .filter(({ row }) => floorFilter === 'ALL' || (row.floor || 'Ground Floor') === floorFilter);
-  }, [rows, floorFilter]);
+    return floorGroups.flatMap((g) => g.entries);
+  }, [floorGroups]);
 
-  // Add a new empty row at the end (assigned to selected floor or defaultFloor)
-  const handleAddRow = () => {
-    const targetFloor = floorFilter !== 'ALL' ? floorFilter : defaultFloor;
+  const handleAddRowToFloor = (targetFloor: string) => {
     const newRow = createEmptyRow(targetFloor);
     setRows((prev) => [...prev, newRow]);
-    onNotify?.(`Added row Sl.no. ${rows.length + 1} (${targetFloor})`);
+    onNotify?.(`Added room to ${targetFloor}`);
+  };
+
+  const handleAddRow = () => {
+    const targetFloor = floorFilter !== 'ALL' ? floorFilter : defaultFloor;
+    handleAddRowToFloor(targetFloor);
   };
 
   const handleApplyFloorToSelected = (targetFloor: string) => {
@@ -424,30 +689,21 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     }
   };
 
-  // Toggle selection for one row
   const toggleRowSelection = (id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
   };
 
-  // Toggle select all rows
   const allSelected = rows.length > 0 && selectedIds.size === rows.length;
   const toggleSelectAll = () => {
-    if (allSelected) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(rows.map((r) => r.id)));
-    }
+    if (allSelected) setSelectedIds(new Set());
+    else setSelectedIds(new Set(rows.map((r) => r.id)));
   };
 
-  // Delete all selected rows
   const handleDeleteSelected = () => {
     if (selectedIds.size === 0) return;
     const count = selectedIds.size;
@@ -456,17 +712,12 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     onNotify?.(`Deleted ${count} selected ${count === 1 ? 'row' : 'rows'}. Serial numbers updated.`);
   };
 
-  // Update individual cell value (with bidirectional SQMT <-> Sqft conversion, Lux light sizing, and HVAC auto-sync)
-  const handleCellChange = (
-    rowId: string,
-    key: keyof Omit<InventoryRow, 'id'>,
-    value: string
-  ) => {
+  const handleCellChange = (rowId: string, key: string, value: string) => {
     const SQFT_PER_SQMT = 10.7639104;
     setRows((prev) =>
       prev.map((row) => {
         if (row.id !== rowId) return row;
-        let nextRow: InventoryRow = { ...row, [key]: value };
+        let nextRow: InventoryRow = setRowCellValue(row, key, value);
 
         if (key === 'sqmt') {
           if (value.trim() === '') {
@@ -488,7 +739,7 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
           }
         }
 
-        if (LIGHTING_FIXTURE_KEY_SET.has(key)) {
+        if (lightKeySet.has(key)) {
           nextRow.luxAutoSynced = false;
         }
 
@@ -500,10 +751,10 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
         }
 
         if (key === 'sqmt' || key === 'sqft' || key === 'targetLux') {
-          nextRow = applyLuxLightsToRow(nextRow, luxSettings);
+          nextRow = applyLuxLightsToRow(nextRow, luxSettings, undefined, schema);
         }
 
-        if (autoSyncHvac && !MANUAL_ONLY_FIELDS.has(key)) {
+        if (autoSyncHvac && !MANUAL_ONLY_FIELDS.has(key) && schema.byKey[key]?.group !== 'fan' && schema.byKey[key]?.group !== 'ac') {
           nextRow = applyHvacSyncToRow(nextRow, hvacSettings);
         }
         return nextRow;
@@ -511,7 +762,6 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     );
   };
 
-  // Patch arbitrary HVAC/Vent fields on a row
   const handlePatchRow = (
     rowId: string,
     patch: Partial<InventoryRow>,
@@ -528,7 +778,6 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     );
   };
 
-  // Toggle Raw vs Emergency supply for a specific room and column (#H17-#H21)
   const handlePowerSourceChange = (
     rowId: string,
     colKey: RawEmergencyColumnKey,
@@ -548,7 +797,6 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     );
   };
 
-  // Apply Raw or Emergency across all rooms for a single column (#H17-#H21)
   const handleColumnPowerSourceAll = (
     colKey: RawEmergencyColumnKey,
     colLabel: string,
@@ -568,7 +816,6 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     );
   };
 
-  // Select room Lux category from IS:3646 dropdown
   const handleLuxCategoryChange = (rowId: string, categoryId: string) => {
     const resolvedId = resolveLuxReferenceId(categoryId);
     const ref = getLuxReferenceById(resolvedId);
@@ -588,7 +835,7 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
           exposureType: inferredExposure,
         };
 
-        nextRow = applyLuxLightsToRow(nextRow, luxSettings);
+        nextRow = applyLuxLightsToRow(nextRow, luxSettings, undefined, schema);
         return autoSyncHvac ? applyHvacSyncToRow(nextRow, hvacSettings) : nextRow;
       })
     );
@@ -599,7 +846,7 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     if (nextSettings.autoFillLightsFromLux) {
       setRows((prev) =>
         prev.map((r) => {
-          const withLights = applyLuxLightsToRow(r, nextSettings);
+          const withLights = applyLuxLightsToRow(r, nextSettings, undefined, schema);
           return autoSyncHvac ? applyHvacSyncToRow(withLights, hvacSettings) : withLights;
         })
       );
@@ -609,14 +856,15 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
   const handleSyncAllLuxLights = () => {
     setRows((prev) =>
       prev.map((r) => {
-        const withLights = applyLuxLightsToRow(r, luxSettings, { force: true });
+        const withLights = applyLuxLightsToRow(r, luxSettings, { force: true }, schema);
         return autoSyncHvac ? applyHvacSyncToRow(withLights, hvacSettings) : withLights;
       })
     );
-    onNotify?.('Synced lighting fixture quantities & building load from IS:3646 Lux targets.');
+    onNotify?.(
+      `Synced ${schema.lightRange} fixture quantities & building load from IS:3646 Lux targets.`
+    );
   };
 
-  // Update HVAC settings & optionally re-sync rows
   const handleUpdateHvacSettings = (nextSettings: HvacDesignSettings) => {
     setHvacSettings(nextSettings);
     if (autoSyncHvac) {
@@ -624,21 +872,20 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     }
   };
 
-  // Sync calculated #H10-#H14 & #H21-#H22 across all rows
   const handleSyncAllHvacToInventory = () => {
     setRows((prev) => prev.map((r) => applyHvacSyncToRow(r, hvacSettings)));
-    onNotify?.('Updated #H10–#H14 (Fans/Toilet Exhaust) & #H21–#H22 (AC/Tonnage) for all rooms.');
+    onNotify?.(
+      `Updated Fan Load (${schema.fanRange}) & AC (${schema.acRange}) for all rooms.`
+    );
   };
 
-  // Sync single row
   const handleSyncSingleHvacRow = (rowId: string) => {
     setRows((prev) =>
       prev.map((r) => (r.id === rowId ? applyHvacSyncToRow(r, hvacSettings) : r))
     );
-    onNotify?.('Updated #H10–#H14 & #H21–#H22 for selected room.');
+    onNotify?.(`Updated Fan Load (${schema.fanRange}) & AC (${schema.acRange}) for selected room.`);
   };
 
-  // Drag-and-drop row reordering (bound strictly to drag handle so native selects/inputs inside rows never get hijacked)
   const handleDragStart = (index: number, e: React.DragEvent<HTMLElement>) => {
     setDraggedIndex(index);
     e.dataTransfer.effectAllowed = 'move';
@@ -652,22 +899,27 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
   const handleDragOver = (index: number, e: React.DragEvent<HTMLTableRowElement>) => {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
-    if (dragOverIndex !== index) {
-      setDragOverIndex(index);
-    }
+    if (dragOverIndex !== index) setDragOverIndex(index);
   };
 
   const handleDrop = (dropIndex: number, e: React.DragEvent<HTMLTableRowElement>) => {
     e.preventDefault();
-    const fromIndex = draggedIndex !== null ? draggedIndex : parseInt(e.dataTransfer.getData('text/plain'), 10);
+    const fromIndex =
+      draggedIndex !== null ? draggedIndex : parseInt(e.dataTransfer.getData('text/plain'), 10);
     if (!isNaN(fromIndex) && fromIndex !== dropIndex && fromIndex >= 0 && fromIndex < rows.length) {
-      setRows((prev) => {
-        const updated = [...prev];
-        const [moved] = updated.splice(fromIndex, 1);
-        updated.splice(dropIndex, 0, moved);
-        return updated;
-      });
-      onNotify?.(`Moved item from Sl.no. ${fromIndex + 1} to Sl.no. ${dropIndex + 1}`);
+      const fromFloor = rows[fromIndex]?.floor || 'Ground Floor';
+      const toFloor = rows[dropIndex]?.floor || 'Ground Floor';
+      if (fromFloor !== toFloor) {
+        onNotify?.(`Reorder within "${fromFloor}", or change the Floor No. dropdown to move between floors.`);
+      } else {
+        setRows((prev) => {
+          const updated = [...prev];
+          const [moved] = updated.splice(fromIndex, 1);
+          updated.splice(dropIndex, 0, moved);
+          return updated;
+        });
+        onNotify?.(`Reordered room inside ${fromFloor}`);
+      }
     }
     setDraggedIndex(null);
     setDragOverIndex(null);
@@ -678,19 +930,25 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     setDragOverIndex(null);
   };
 
-  // Explicit move up / move down helper buttons
   const moveRow = (index: number, direction: -1 | 1) => {
-    const target = index + direction;
-    if (target < 0 || target >= rows.length) return;
+    const floorName = rows[index]?.floor || 'Ground Floor';
+    const sameFloorIndices = rows
+      .map((r, i) => ({ i, f: r.floor || 'Ground Floor' }))
+      .filter((x) => x.f === floorName)
+      .map((x) => x.i);
+    const pos = sameFloorIndices.indexOf(index);
+    const targetPos = pos + direction;
+    if (pos === -1 || targetPos < 0 || targetPos >= sameFloorIndices.length) return;
+    const swapIndex = sameFloorIndices[targetPos];
     setRows((prev) => {
       const updated = [...prev];
-      const [moved] = updated.splice(index, 1);
-      updated.splice(target, 0, moved);
+      const temp = updated[index];
+      updated[index] = updated[swapIndex];
+      updated[swapIndex] = temp;
       return updated;
     });
   };
 
-  // Reset inventory rows
   const handleResetRows = () => {
     if (window.confirm('Clear all entries and reset the inventory table to 3 blank rows?')) {
       setRows([
@@ -704,79 +962,69 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     }
   };
 
-  // Calculate Lux requirements for every row
-  const rowLuxCalcs = useMemo(() => {
-    return rows.map((row) => computeRowLux(row, luxSettings));
-  }, [rows, luxSettings]);
+  const rowLuxCalcs = useMemo(
+    () => rows.map((row) => computeRowLux(row, luxSettings, schema)),
+    [rows, luxSettings, schema]
+  );
 
-  // Calculate CFM, Toilet Ventilation (#H10-#H14) & Cooling Load (#H21-#H22) for every row
-  const rowHvacCalcs = useMemo(() => {
-    return rows.map((row) => computeRowHvac(row, hvacSettings));
-  }, [rows, hvacSettings]);
+  const rowHvacCalcs = useMemo(
+    () => rows.map((row) => computeRowHvac(row, hvacSettings, schema)),
+    [rows, hvacSettings, schema]
+  );
 
-  // Calculate column totals across all rows
   const columnTotals = useMemo(() => {
     const totals: Record<string, number> = {};
-    for (const col of INVENTORY_COLUMNS) {
-      if (col.type === 'number' && col.key !== 'slNo') {
-        const fieldKey = col.key;
-        totals[fieldKey] = rows.reduce((sum, row) => {
-          const val = parseFloat(row[fieldKey] || '');
-          return sum + (isNaN(val) ? 0 : val);
-        }, 0);
-      }
+    for (const col of schema.allCols) {
+      if (col.isComputed || col.type !== 'number' || col.key === 'slNo') continue;
+      totals[col.key] = rows.reduce((sum, row) => {
+        const val = parseFloat(getRowCellValue(row, col.key));
+        return sum + (isNaN(val) ? 0 : val);
+      }, 0);
     }
     return totals;
-  }, [rows]);
+  }, [rows, schema]);
 
-  // Calculate Raw vs Emergency breakdown for columns #H17-#H21
   const rawEmergencyTotals = useMemo(() => {
     const breakdown: Record<
-      RawEmergencyColumnKey,
+      string,
       { raw: number; emergency: number; rawRooms: number; emergencyRooms: number }
-    > = {
-      socket2x5a: { raw: 0, emergency: 0, rawRooms: 0, emergencyRooms: 0 },
-      socket20a: { raw: 0, emergency: 0, rawRooms: 0, emergencyRooms: 0 },
-      computerBoard: { raw: 0, emergency: 0, rawRooms: 0, emergencyRooms: 0 },
-      socket3x20a: { raw: 0, emergency: 0, rawRooms: 0, emergencyRooms: 0 },
-      noOfAc: { raw: 0, emergency: 0, rawRooms: 0, emergencyRooms: 0 },
-    };
-
+    > = {};
+    for (const col of schema.powerToggleCols) {
+      breakdown[col.key] = { raw: 0, emergency: 0, rawRooms: 0, emergencyRooms: 0 };
+    }
     for (const row of rows) {
-      for (const key of RAW_EMERGENCY_KEYS) {
-        const mode = getRowPowerSource(row, key);
-        const val = parseFloat(row[key] || '');
+      for (const col of schema.powerToggleCols) {
+        const mode = getRowPowerSource(row, col.key, col);
+        const val = parseFloat(getRowCellValue(row, col.key));
         const numeric = isNaN(val) ? 0 : val;
         if (mode === 'emergency') {
-          breakdown[key].emergency += numeric;
-          breakdown[key].emergencyRooms += 1;
+          breakdown[col.key].emergency += numeric;
+          breakdown[col.key].emergencyRooms += 1;
         } else {
-          breakdown[key].raw += numeric;
-          breakdown[key].rawRooms += 1;
+          breakdown[col.key].raw += numeric;
+          breakdown[col.key].rawRooms += 1;
         }
       }
     }
-
     return breakdown;
-  }, [rows]);
+  }, [rows, schema]);
 
-  // Calculate Total Raw vs Emergency Tonnage (#H22) based on #H21 (no of AC) Raw/Emergency toggle
   const tonnageSplit = useMemo(() => {
     let raw = 0;
     let emergency = 0;
+    const acQtyCol = schema.byKey.noOfAc;
     for (const row of rows) {
       const trVal = parseFloat(row.tonnage || '');
       const numericTr = isNaN(trVal) ? 0 : trVal;
-      if (getRowPowerSource(row, 'noOfAc') === 'emergency') {
+      if (getRowPowerSource(row, 'noOfAc', acQtyCol) === 'emergency') {
         emergency += numericTr;
       } else {
         raw += numericTr;
       }
     }
     return { raw, emergency };
-  }, [rows]);
+  }, [rows, schema]);
 
-  // Overall Lux Totals across all rooms
   const luxTotals = useMemo(() => {
     return rowLuxCalcs.reduce(
       (acc, c) => ({
@@ -788,57 +1036,86 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     );
   }, [rowLuxCalcs]);
 
-  // Export Inventory + Room-wise Lux + Cooling Load & CFM to Excel (.xlsx)
+  const totalEmergencyPts = useMemo(() => {
+    return schema.powerToggleCols.reduce(
+      (sum, c) => sum + (rawEmergencyTotals[c.key]?.emergency || 0),
+      0
+    );
+  }, [schema, rawEmergencyTotals]);
+
+  // Dynamic two-tier grouped Excel Export (.xlsx)
   const handleExportExcel = async () => {
     const XLSX = await import('xlsx');
-    const activeCoreCols = exportVisibleOnly ? visibleCoreCols : INVENTORY_COLUMNS.slice(0, 5);
-    const activeLuxCols = exportVisibleOnly ? visibleLuxCols : LUX_COLUMN_DEFS;
-    const activeHvacCols = exportVisibleOnly ? visibleHvacCols : HVAC_COLUMN_DEFS;
-    const activeRemCols = exportVisibleOnly ? visibleRemainingCols : INVENTORY_COLUMNS.slice(5);
-    const activeInvCols = [...activeCoreCols, ...activeRemCols];
-
-    const luxBadgeMap: Record<LuxColumnId, string> = {
-      inv_hdr_lux_category: 'H23',
-      inv_hdr_target_lux: 'H24',
-      inv_hdr_req_lumens: 'H25',
-      inv_hdr_installed_lux: 'H26',
-      inv_hdr_lux_status: 'H27',
-    };
-    const luxLabelMap: Record<LuxColumnId, string> = {
-      inv_hdr_lux_category: 'Room Lux Category (IS:3646)',
-      inv_hdr_target_lux: 'Target Lux (lx)',
-      inv_hdr_req_lumens: 'Req. Lumens (Design)',
-      inv_hdr_installed_lux: 'Installed Lumens / Achieved Lux',
-      inv_hdr_lux_status: 'Lux Status / Gap',
-    };
-    const hvacBadgeMap: Record<HvacColumnId, string> = {
-      inv_hdr_ac_required: 'H28',
-      inv_hdr_cfm_vent: 'H29',
-      inv_hdr_cooling_load: 'H30',
-    };
-    const hvacLabelMap: Record<HvacColumnId, string> = {
-      inv_hdr_ac_required: 'AC Required?',
-      inv_hdr_cfm_vent: 'Room CFM & Vent Mode',
-      inv_hdr_cooling_load: 'Cooling Load (TR / BTU)',
+    const activeByGroup: Record<InventoryColumnGroup, InventoryColumn[]> = {
+      core: exportVisibleOnly ? visibleCoreCols : schema.coreCols,
+      lux: exportVisibleOnly ? visibleLuxCols : schema.luxCols,
+      hvac: exportVisibleOnly ? visibleHvacCols : schema.hvacCols,
+      light: exportVisibleOnly ? visibleLightCols : schema.lightCols,
+      fan: exportVisibleOnly ? visibleFanCols : schema.fanCols,
+      socket: exportVisibleOnly ? visibleSocketCols : schema.socketCols,
+      ac: exportVisibleOnly ? visibleAcCols : schema.acCols,
     };
 
-    const headerIdsRow = [
-      ...activeCoreCols.map((c) => c.badgeId),
-      ...activeLuxCols.map((c) => luxBadgeMap[c.id]),
-      ...activeHvacCols.map((c) => hvacBadgeMap[c.id]),
-      ...activeRemCols.map((c) => c.badgeId),
-    ];
-    const headersRow = [
-      ...activeCoreCols.map((c) => c.label),
-      ...activeLuxCols.map((c) => luxLabelMap[c.id]),
-      ...activeHvacCols.map((c) => hvacLabelMap[c.id]),
-      ...activeRemCols.map((c) => c.label),
-    ];
+    const flatCols = GROUP_ORDER.flatMap((g) => activeByGroup[g]);
+    const groupRow: string[] = [];
+    for (const g of GROUP_ORDER) {
+      const cols = activeByGroup[g];
+      if (cols.length === 0) continue;
+      groupRow.push(GROUP_DISPLAY_LABEL[g], ...Array(Math.max(0, cols.length - 1)).fill(''));
+    }
 
-    const mapInvCell = (row: InventoryRow, idx: number, col: InventoryColumn) => {
+    const headerIdsRow = flatCols.map((c) => c.badgeId);
+    const headersRow = flatCols.map((c) => {
+      const spec = getColumnSpecSubLabel(c);
+      return c.isCustom && spec ? `${c.label} (${spec})` : c.label;
+    });
+
+    const getCellExportVal = (
+      row: InventoryRow,
+      idx: number,
+      col: InventoryColumn
+    ): string | number => {
+      const calc = rowLuxCalcs[idx];
+      const hCalc = rowHvacCalcs[idx];
       if (col.key === 'slNo') return idx + 1;
       if (col.key === 'floor') return row.floor || 'Ground Floor';
-      const raw = row[col.key] || '';
+      if (col.key === 'lux_category') return calc.luxRefLabel;
+      if (col.key === 'target_lux') return calc.targetLux || '';
+      if (col.key === 'req_lumens') {
+        return calc.requiredDesignLumens > 0 ? Math.round(calc.requiredDesignLumens) : '';
+      }
+      if (col.key === 'installed_lux') {
+        return calc.installedLumens > 0
+          ? `${Math.round(calc.installedLumens)} lm (${Math.round(calc.achievedLux)} lx)`
+          : 0;
+      }
+      if (col.key === 'lux_status') {
+        return calc.areaSqm <= 0 || calc.targetLux <= 0
+          ? 'Enter Area & Lux Category'
+          : calc.luxGap >= 0
+          ? `OK (+${Math.round(calc.luxGap)} lx)`
+          : `Deficit ${Math.round(calc.luxGap)} lx (Need +${Math.round(calc.lumenGap).toLocaleString()} lm)`;
+      }
+      if (col.key === 'ac_required') return hCalc.acEnabled ? 'Yes' : 'No';
+      if (col.key === 'cfm_vent') {
+        return hCalc.areaSqm > 0
+          ? `${Math.round(hCalc.requiredCfm)} CFM (${
+              hCalc.effectiveVentType === 'toilet'
+                ? `Toilet ${hvacSettings.toiletAch} ACH`
+                : hCalc.effectiveVentType === 'kitchen_lab'
+                ? 'Kitchen/Lab'
+                : 'General'
+            })`
+          : hCalc.effectiveVentType;
+      }
+      if (col.key === 'cooling_load') {
+        return hCalc.acEnabled && hCalc.areaSqm > 0
+          ? `${hCalc.calculatedTr.toFixed(2)} TR (${Math.round(hCalc.totalBtuHr).toLocaleString()} BTU/hr)`
+          : hCalc.acEnabled
+          ? 'Enter Area'
+          : 'No AC';
+      }
+      const raw = getRowCellValue(row, col.key);
       if (col.type === 'number' && raw !== '') {
         const parsed = parseFloat(raw);
         return isNaN(parsed) ? raw : parsed;
@@ -846,91 +1123,46 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
       return raw;
     };
 
-    const bodyRows = rows.map((row, idx) => {
-      const calc = rowLuxCalcs[idx];
-      const hCalc = rowHvacCalcs[idx];
-      const statusText =
-        calc.areaSqm <= 0 || calc.targetLux <= 0
-          ? 'Enter Area & Lux Category'
-          : calc.luxGap >= 0
-          ? `OK (+${Math.round(calc.luxGap)} lx)`
-          : `Deficit ${Math.round(calc.luxGap)} lx (Need +${Math.round(calc.lumenGap).toLocaleString()} lm)`;
-
-      const luxValues: Record<LuxColumnId, string | number> = {
-        inv_hdr_lux_category: calc.luxRefLabel,
-        inv_hdr_target_lux: calc.targetLux || '',
-        inv_hdr_req_lumens: calc.requiredDesignLumens > 0 ? Math.round(calc.requiredDesignLumens) : '',
-        inv_hdr_installed_lux:
-          calc.installedLumens > 0
-            ? `${Math.round(calc.installedLumens)} lm (${Math.round(calc.achievedLux)} lx)`
-            : 0,
-        inv_hdr_lux_status: statusText,
-      };
-
-      const hvacValues: Record<HvacColumnId, string | number> = {
-        inv_hdr_ac_required: hCalc.acEnabled ? 'Yes' : 'No',
-        inv_hdr_cfm_vent:
-          hCalc.areaSqm > 0
-            ? `${Math.round(hCalc.requiredCfm)} CFM (${hCalc.effectiveVentType === 'toilet' ? 'Toilet 12 ACH' : hCalc.effectiveVentType === 'kitchen_lab' ? 'Kitchen/Lab' : 'General'})`
-            : hCalc.effectiveVentType,
-        inv_hdr_cooling_load:
-          hCalc.acEnabled && hCalc.areaSqm > 0
-            ? `${hCalc.calculatedTr.toFixed(2)} TR (${Math.round(hCalc.totalBtuHr).toLocaleString()} BTU/hr)`
-            : hCalc.acEnabled
-            ? 'Enter Area'
-            : 'No AC',
-      };
-
-      return [
-        ...activeCoreCols.map((col) => mapInvCell(row, idx, col)),
-        ...activeLuxCols.map((col) => luxValues[col.id]),
-        ...activeHvacCols.map((col) => hvacValues[col.id]),
-        ...activeRemCols.map((col) => mapInvCell(row, idx, col)),
-      ];
-    });
-
-    const mapTotalCell = (col: InventoryColumn) => {
-      if (col.key === 'slNo' || col.key === 'floor') return '';
-      if (col.key === 'room') return 'TOTAL';
-      const totalVal = columnTotals[col.key] || 0;
-      return Number(totalVal.toFixed(2));
-    };
-
-    const luxTotalValues: Record<LuxColumnId, string | number> = {
-      inv_hdr_lux_category: `UF=${luxSettings.utilizationFactor}, MF=${luxSettings.maintenanceFactor}`,
-      inv_hdr_target_lux: '',
-      inv_hdr_req_lumens: Math.round(luxTotals.totalRequiredDesignLumens),
-      inv_hdr_installed_lux: Math.round(luxTotals.totalInstalledLumens),
-      inv_hdr_lux_status:
-        luxTotals.totalRequiredDesignLumens > 0
-          ? `Gap: ${Math.round(luxTotals.totalInstalledLumens - luxTotals.totalRequiredDesignLumens).toLocaleString()} lm`
-          : '',
-    };
+    const bodyRows = rows.map((row, idx) =>
+      flatCols.map((col) => getCellExportVal(row, idx, col))
+    );
 
     const totalCfmSum = rowHvacCalcs.reduce((s, c) => s + c.requiredCfm, 0);
     const totalTrSum = rowHvacCalcs.reduce((s, c) => s + c.calculatedTr, 0);
     const totalAcRooms = rowHvacCalcs.filter((c) => c.acEnabled).length;
-    const hvacTotalValues: Record<HvacColumnId, string | number> = {
-      inv_hdr_ac_required: `${totalAcRooms}/${rows.length} AC`,
-      inv_hdr_cfm_vent: `${Math.round(totalCfmSum).toLocaleString()} CFM`,
-      inv_hdr_cooling_load: `${totalTrSum.toFixed(2)} TR`,
-    };
 
-    const totalRow = [
-      ...activeCoreCols.map(mapTotalCell),
-      ...activeLuxCols.map((col) => luxTotalValues[col.id]),
-      ...activeHvacCols.map((col) => hvacTotalValues[col.id]),
-      ...activeRemCols.map(mapTotalCell),
-    ];
+    const totalRow = flatCols.map((col): string | number => {
+      if (col.key === 'slNo' || col.key === 'floor') return '';
+      if (col.key === 'room') return 'TOTAL';
+      if (col.key === 'lux_category') {
+        return `UF=${luxSettings.utilizationFactor}, MF=${luxSettings.maintenanceFactor}`;
+      }
+      if (col.key === 'target_lux') return '';
+      if (col.key === 'req_lumens') return Math.round(luxTotals.totalRequiredDesignLumens);
+      if (col.key === 'installed_lux') return Math.round(luxTotals.totalInstalledLumens);
+      if (col.key === 'lux_status') {
+        return luxTotals.totalRequiredDesignLumens > 0
+          ? `Gap: ${Math.round(
+              luxTotals.totalInstalledLumens - luxTotals.totalRequiredDesignLumens
+            ).toLocaleString()} lm`
+          : '';
+      }
+      if (col.key === 'ac_required') return `${totalAcRooms}/${rows.length} AC`;
+      if (col.key === 'cfm_vent') return `${Math.round(totalCfmSum).toLocaleString()} CFM`;
+      if (col.key === 'cooling_load') return `${totalTrSum.toFixed(2)} TR`;
+      const totalVal = columnTotals[col.key] || 0;
+      return Number(totalVal.toFixed(2));
+    });
 
     const mapPowerSplitCell = (col: InventoryColumn, mode: PowerSourceType): string | number => {
       if (col.key === 'slNo' || col.key === 'floor') return '';
       if (col.key === 'room') {
-        return mode === 'raw' ? 'RAW POWER TOTAL (#H17–#H21 & TR)' : 'EMERGENCY POWER TOTAL (#H17–#H21 & TR)';
+        return mode === 'raw'
+          ? `RAW POWER TOTAL (${schema.rawEmgRangeLabel})`
+          : `EMERGENCY POWER TOTAL (${schema.rawEmgRangeLabel})`;
       }
-      if (isRawEmergencyKey(col.key)) {
-        const val = rawEmergencyTotals[col.key][mode];
-        return Number(val.toFixed(2));
+      if (powerToggleKeySet.has(col.key)) {
+        return Number((rawEmergencyTotals[col.key]?.[mode] || 0).toFixed(2));
       }
       if (col.key === 'tonnage') {
         return Number(tonnageSplit[mode].toFixed(2));
@@ -938,24 +1170,16 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
       return '';
     };
 
-    const rawPowerTotalRow = [
-      ...activeCoreCols.map((col) => mapPowerSplitCell(col, 'raw')),
-      ...activeLuxCols.map(() => ''),
-      ...activeHvacCols.map(() => ''),
-      ...activeRemCols.map((col) => mapPowerSplitCell(col, 'raw')),
-    ];
-
-    const emergencyPowerTotalRow = [
-      ...activeCoreCols.map((col) => mapPowerSplitCell(col, 'emergency')),
-      ...activeLuxCols.map(() => ''),
-      ...activeHvacCols.map(() => ''),
-      ...activeRemCols.map((col) => mapPowerSplitCell(col, 'emergency')),
-    ];
+    const rawPowerTotalRow = flatCols.map((col) => mapPowerSplitCell(col, 'raw'));
+    const emergencyPowerTotalRow = flatCols.map((col) => mapPowerSplitCell(col, 'emergency'));
 
     const sheetData = [
       [projectTitle],
-      [`Generated on ${new Date().toLocaleDateString('en-IN')} | IS : 3646 Lux & HVAC Cooling Load / CFM Sizing | ${activeInvCols.length + activeLuxCols.length + activeHvacCols.length} columns`],
+      [
+        `Generated on ${new Date().toLocaleDateString('en-IN')} | Light: ${schema.lightRange} | Fan: ${schema.fanRange} | Socket: ${schema.socketRange} | AC: ${schema.acRange} | ${flatCols.length} columns`,
+      ],
       [],
+      groupRow,
       headerIdsRow,
       headersRow,
       ...bodyRows,
@@ -965,26 +1189,18 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     ];
 
     const ws1 = XLSX.utils.aoa_to_sheet(sheetData);
-    const luxWidths: Record<LuxColumnId, number> = {
-      inv_hdr_lux_category: 36,
-      inv_hdr_target_lux: 15,
-      inv_hdr_req_lumens: 20,
-      inv_hdr_installed_lux: 26,
-      inv_hdr_lux_status: 28,
-    };
-    const hvacWidths: Record<HvacColumnId, number> = {
-      inv_hdr_ac_required: 14,
-      inv_hdr_cfm_vent: 28,
-      inv_hdr_cooling_load: 26,
-    };
-    ws1['!cols'] = [
-      ...activeCoreCols.map((col) => ({
-        wch: col.key === 'slNo' ? 8 : col.key === 'floor' ? 16 : col.key === 'room' ? 24 : 15,
-      })),
-      ...activeLuxCols.map((col) => ({ wch: luxWidths[col.id] })),
-      ...activeHvacCols.map((col) => ({ wch: hvacWidths[col.id] })),
-      ...activeRemCols.map(() => ({ wch: 15 })),
-    ];
+    ws1['!cols'] = flatCols.map((col) => {
+      if (col.key === 'slNo') return { wch: 8 };
+      if (col.key === 'floor') return { wch: 16 };
+      if (col.key === 'room') return { wch: 24 };
+      if (col.key === 'lux_category') return { wch: 36 };
+      if (col.key === 'installed_lux' || col.key === 'cooling_load' || col.key === 'cfm_vent') {
+        return { wch: 26 };
+      }
+      if (col.key === 'lux_status') return { wch: 28 };
+      if (col.key === 'req_lumens') return { wch: 20 };
+      return { wch: 16 };
+    });
 
     // Second sheet: IS 3646 Lux Reference Table
     const refData = [
@@ -1003,9 +1219,19 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
     ws2['!cols'] = [{ wch: 24 }, { wch: 10 }, { wch: 46 }, { wch: 18 }, { wch: 18 }];
 
     // Third sheet: Room-wise Cooling Load & CFM Chart + Reference Table
+    const f1200 = schema.getBadge('ceilingFan1200', 'F1');
+    const f1400 = schema.getBadge('ceilingFan1400', 'F2');
+    const fWall = schema.getBadge('wallFan400', 'F3');
+    const fEx225 = schema.getBadge('exhaustFan225', 'F4');
+    const fEx300 = schema.getBadge('exhaustFan300', 'F5');
+    const acQtyB = schema.acQtyBadge || 'AC1';
+    const acTrB = schema.acTonnageBadge || 'AC2';
+
     const coolingSheetData = [
       ['Room-Wise Cooling Load, CFM & Toilet Ventilation Chart'],
-      [`Default Ceiling Ht: ${hvacSettings.defaultHeightFt} ft | Room ACH: ${hvacSettings.generalAch} | Toilet ACH: ${hvacSettings.toiletAch} | Safety Margin: ${hvacSettings.safetyFactorPct}%`],
+      [
+        `Default Ceiling Ht: ${hvacSettings.defaultHeightFt} ft | Room ACH: ${hvacSettings.generalAch} | Toilet ACH: ${hvacSettings.toiletAch} | Safety Margin: ${hvacSettings.safetyFactorPct}%`,
+      ],
       [],
       [
         'Sl.no.',
@@ -1017,19 +1243,19 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
         'Height (ft)',
         'People',
         'Required CFM',
-        'H10 (1200mm)',
-        'H11 (1400mm)',
-        'H12 (Wall Fan)',
-        'H13 (225mm Exh)',
-        'H14 (300mm Exh)',
+        `${f1200} (1200mm)`,
+        `${f1400} (1400mm)`,
+        `${fWall} (Wall Fan)`,
+        `${fEx225} (225mm Exh)`,
+        `${fEx300} (300mm Exh)`,
         'Envelope BTU/hr',
         'Occupant BTU/hr',
         'Lighting BTU/hr',
         'Equipment BTU/hr',
         'Total BTU/hr',
         'Calculated TR',
-        'H21 (No. of AC)',
-        'H22 (Total Tonnage TR)',
+        `${acQtyB} (No. of AC)`,
+        `${acTrB} (Total Tonnage TR)`,
       ],
       ...rows.map((row, idx) => {
         const c = rowHvacCalcs[idx];
@@ -1072,83 +1298,63 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
       ]),
     ];
     const ws3 = XLSX.utils.aoa_to_sheet(coolingSheetData);
-    ws3['!cols'] = [
-      { wch: 8 },
-      { wch: 22 },
-      { wch: 11 },
-      { wch: 12 },
-      { wch: 14 },
-      { wch: 13 },
-      { wch: 11 },
-      { wch: 9 },
-      { wch: 13 },
-      { wch: 13 },
-      { wch: 13 },
-      { wch: 13 },
-      { wch: 14 },
-      { wch: 14 },
-      { wch: 15 },
-      { wch: 15 },
-      { wch: 14 },
-      { wch: 15 },
-      { wch: 14 },
-      { wch: 13 },
-      { wch: 14 },
-      { wch: 18 },
-    ];
+    ws3['!cols'] = Array(22).fill({ wch: 15 });
+    ws3['!cols'][0] = { wch: 8 };
+    ws3['!cols'][1] = { wch: 22 };
 
-    // Fourth sheet: Raw vs Emergency Supply Breakdown for #H17 - #H21 + AC Tonnage (#H22)
-    const rawEmgCols = INVENTORY_COLUMNS.filter((c) => isRawEmergencyKey(c.key));
+    // Fourth sheet: Raw vs Emergency Supply Breakdown
+    const rawEmgCols = schema.powerToggleCols;
+    const hasTonnage = Boolean(schema.byKey.tonnage);
     const powerModeSheetData = [
-      ['Room-Wise Raw vs Emergency Supply Schedule (#H17–#H21 & AC Tonnage #H22)'],
+      [`Room-Wise Raw vs Emergency Supply Schedule (${schema.rawEmgRangeLabel})`],
       [`Generated on ${new Date().toLocaleDateString('en-IN')}`],
       [],
       [
         'Sl.no.',
         'Room',
         ...rawEmgCols.flatMap((c) => [`${c.badgeId} ${c.label} (Qty)`, `${c.badgeId} Supply Mode`]),
-        'H22 Tonnage (TR)',
-        'H22 AC Supply Mode (from H21)',
+        ...(hasTonnage
+          ? [`${acTrB} Tonnage (TR)`, `${acTrB} AC Supply Mode (from ${acQtyB})`]
+          : []),
       ],
       ...rows.map((row, idx) => {
         const trParsed = row.tonnage ? parseFloat(row.tonnage) : 0;
         const trVal = isNaN(trParsed) ? 0 : trParsed;
-        const acMode = getRowPowerSource(row, 'noOfAc') === 'emergency' ? 'EMERGENCY' : 'RAW';
+        const acMode =
+          getRowPowerSource(row, 'noOfAc', schema.byKey.noOfAc) === 'emergency'
+            ? 'EMERGENCY'
+            : 'RAW';
         return [
           idx + 1,
           row.room || `Room ${idx + 1}`,
           ...rawEmgCols.flatMap((c) => {
-            const key = c.key as RawEmergencyColumnKey;
-            const rawVal = row[key] || '';
+            const rawVal = getRowCellValue(row, c.key);
             const parsed = rawVal !== '' ? parseFloat(rawVal) : 0;
             const qty = isNaN(parsed) ? 0 : parsed;
-            const mode = getRowPowerSource(row, key) === 'emergency' ? 'EMERGENCY' : 'RAW';
+            const mode = getRowPowerSource(row, c.key, c) === 'emergency' ? 'EMERGENCY' : 'RAW';
             return [qty, mode];
           }),
-          trVal,
-          acMode,
+          ...(hasTonnage ? [trVal, acMode] : []),
         ];
       }),
       [],
       [
         '',
         'RAW POWER TOTAL',
-        ...rawEmgCols.flatMap((c) => {
-          const key = c.key as RawEmergencyColumnKey;
-          return [Number(rawEmergencyTotals[key].raw.toFixed(2)), 'RAW'];
-        }),
-        Number(tonnageSplit.raw.toFixed(2)),
-        'RAW',
+        ...rawEmgCols.flatMap((c) => [
+          Number((rawEmergencyTotals[c.key]?.raw || 0).toFixed(2)),
+          'RAW',
+        ]),
+        ...(hasTonnage ? [Number(tonnageSplit.raw.toFixed(2)), 'RAW'] : []),
       ],
       [
         '',
         'EMERGENCY SUPPLY TOTAL',
-        ...rawEmgCols.flatMap((c) => {
-          const key = c.key as RawEmergencyColumnKey;
-          return [Number(rawEmergencyTotals[key].emergency.toFixed(2)), 'EMERGENCY'];
-        }),
-        Number(tonnageSplit.emergency.toFixed(2)),
-        'EMERGENCY',
+        ...rawEmgCols.flatMap((c) => [
+          Number((rawEmergencyTotals[c.key]?.emergency || 0).toFixed(2)),
+          'EMERGENCY',
+        ]),
+        ...(hasTonnage ? [Number(tonnageSplit.emergency.toFixed(2)), 'EMERGENCY'] : []),
       ],
     ];
     const ws4 = XLSX.utils.aoa_to_sheet(powerModeSheetData);
@@ -1156,18 +1362,253 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
       { wch: 8 },
       { wch: 24 },
       ...rawEmgCols.flatMap(() => [{ wch: 16 }, { wch: 16 }]),
-      { wch: 16 },
-      { wch: 24 },
+      ...(hasTonnage ? [{ wch: 16 }, { wch: 24 }] : []),
     ];
 
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws1, 'Inventory Lux & HVAC');
     XLSX.utils.book_append_sheet(wb, ws2, 'IS 3646 Lux Reference');
     XLSX.utils.book_append_sheet(wb, ws3, 'Cooling Load & CFM Chart');
-    XLSX.utils.book_append_sheet(wb, ws4, 'Raw vs Emergency (H17-H22)');
+    XLSX.utils.book_append_sheet(wb, ws4, 'Raw vs Emergency');
     XLSX.writeFile(wb, `Site_Inventory_Lux_CoolingLoad_${Date.now()}.xlsx`);
-    onNotify?.(`Exported ${activeInvCols.length + activeLuxCols.length + activeHvacCols.length} columns + Raw/Emergency & Cooling Load Charts to Excel.`);
+    onNotify?.(
+      `Exported ${flatCols.length} columns + Raw/Emergency & Cooling Load Charts to Excel.`
+    );
   };
+
+  // Render an individual load-group column header (with live ID, spec sub-label, Raw/Emg toggle & delete button)
+  const renderLoadColumnHeader = (col: InventoryColumn) => {
+    const hasPowerToggle = powerToggleKeySet.has(col.key);
+    const emgRoomCount = hasPowerToggle ? rawEmergencyTotals[col.key]?.emergencyRooms || 0 : 0;
+    const specSub = getColumnSpecSubLabel(col);
+
+    return (
+      <th
+        key={col.id}
+        id={col.id}
+        data-header-id={col.badgeId}
+        className={`group/col py-2 px-2 border-b border-r border-slate-300 dark:border-slate-800 align-top ${col.minWidth} ${GROUP_COL_SUB_BG[col.group]}`}
+        title={`ID: ${col.badgeId} — ${col.label}${specSub ? ` (${specSub})` : ''}${
+          col.pdfReferenceNote ? ` · ${col.pdfReferenceNote}` : ''
+        }`}
+      >
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center justify-between gap-1">
+            <span
+              className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded border font-mono text-[10px] font-bold tabular-nums ${GROUP_BADGE_STYLE[col.group]}`}
+            >
+              <Hash className="w-2.5 h-2.5" />
+              {col.badgeId}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => handleDeleteColumn(col)}
+              className="p-0.5 rounded text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 opacity-75 sm:opacity-0 sm:group-hover/col:opacity-100 focus:opacity-100 transition-all"
+              title={`Delete ${col.badgeId} (${col.label})`}
+              aria-label={`Delete column ${col.badgeId} ${col.label}`}
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+
+          <span className="font-semibold text-[11px] leading-tight text-slate-950 dark:text-white">
+            {col.label}
+          </span>
+
+          {specSub && (
+            <span className="text-[9px] font-mono text-slate-600 dark:text-slate-400 leading-tight">
+              {specSub}
+            </span>
+          )}
+
+          {hasPowerToggle && (
+            <div className="inline-flex items-center self-start p-0.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700/90 mt-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  handleColumnPowerSourceAll(col.key as RawEmergencyColumnKey, col.label, 'raw')
+                }
+                className={`px-1.5 py-0.5 rounded text-[9px] font-semibold transition-colors ${
+                  emgRoomCount === 0
+                    ? 'bg-slate-700 text-white'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white'
+                }`}
+                title={`Set all rooms' ${col.label} to Raw supply`}
+              >
+                All Raw
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  handleColumnPowerSourceAll(
+                    col.key as RawEmergencyColumnKey,
+                    col.label,
+                    'emergency'
+                  )
+                }
+                className={`px-1.5 py-0.5 rounded text-[9px] font-semibold transition-colors ${
+                  emgRoomCount === rows.length && rows.length > 0
+                    ? 'bg-amber-600 text-white'
+                    : 'text-amber-800 dark:text-amber-300/80 hover:text-amber-950 dark:hover:text-amber-200'
+                }`}
+                title={`Set all rooms' ${col.label} to Emergency supply`}
+              >
+                All Emergency
+              </button>
+            </div>
+          )}
+        </div>
+      </th>
+    );
+  };
+
+  // Render an empty-group placeholder header when all columns in a load group are deleted
+  const renderEmptyGroupSubHeader = (group: InventoryLoadGroup) => (
+    <th
+      key={`empty-hdr-${group}`}
+      className={`py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-middle min-w-[140px] text-center ${GROUP_COL_SUB_BG[group]}`}
+    >
+      <div className="flex flex-col items-center gap-1.5">
+        <span className="text-[10px] italic text-slate-500 dark:text-slate-400">No columns</span>
+        <div className="inline-flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setAddModalGroup(group)}
+            className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold whitespace-nowrap"
+          >
+            + Add
+          </button>
+          <button
+            type="button"
+            onClick={handleRestoreDefaultsTrigger}
+            className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-[10px] font-medium whitespace-nowrap"
+          >
+            Restore
+          </button>
+        </div>
+      </div>
+    </th>
+  );
+
+  // Render an individual load-group body cell
+  const renderLoadBodyCell = (row: InventoryRow, idx: number, col: InventoryColumn) => {
+    const hasPowerToggle = powerToggleKeySet.has(col.key);
+    const acQtyCol = schema.byKey.noOfAc;
+    const powerMode: PowerSourceType = hasPowerToggle
+      ? getRowPowerSource(row, col.key, col)
+      : col.key === 'tonnage'
+      ? getRowPowerSource(row, 'noOfAc', acQtyCol)
+      : 'raw';
+    const isEmergency = hasPowerToggle && powerMode === 'emergency';
+
+    return (
+      <td
+        key={col.id}
+        headers={col.id}
+        className={`p-1 border-r border-slate-200 dark:border-slate-800/80 align-top ${
+          isEmergency ? 'bg-amber-50/70 dark:bg-amber-950/15' : ''
+        }`}
+      >
+        <div className="flex flex-col gap-1">
+          <input
+            type="number"
+            min="0"
+            step="any"
+            value={getRowCellValue(row, col.key)}
+            onChange={(e) => handleCellChange(row.id, col.key, e.target.value)}
+            placeholder="0"
+            className={`w-full bg-white dark:bg-slate-950/70 hover:bg-slate-50 dark:hover:bg-slate-950 focus:bg-white dark:focus:bg-slate-950 border rounded px-2 py-1.5 text-xs placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none transition-colors text-right font-mono tabular-nums ${
+              isEmergency
+                ? 'border-amber-400 dark:border-amber-500/50 focus:border-amber-600 dark:focus:border-amber-400 text-amber-800 dark:text-amber-200'
+                : 'border-slate-300 dark:border-slate-800 focus:border-emerald-600 dark:focus:border-emerald-500 text-slate-900 dark:text-white'
+            }`}
+          />
+          {hasPowerToggle && (
+            <div
+              className="flex items-center p-0.5 rounded bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 gap-0.5"
+              role="group"
+              aria-label={`${col.label} power supply mode for ${row.room || `Room ${idx + 1}`}`}
+            >
+              <button
+                type="button"
+                aria-pressed={!isEmergency}
+                onClick={() =>
+                  handlePowerSourceChange(row.id, col.key as RawEmergencyColumnKey, 'raw')
+                }
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors shrink-0 ${
+                  !isEmergency
+                    ? 'bg-slate-700 text-white'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+                title="Raw Power Supply"
+              >
+                Raw
+              </button>
+              <button
+                type="button"
+                aria-pressed={isEmergency}
+                onClick={() =>
+                  handlePowerSourceChange(row.id, col.key as RawEmergencyColumnKey, 'emergency')
+                }
+                className={`flex-1 px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                  isEmergency
+                    ? 'bg-amber-600 text-white'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300'
+                }`}
+                title="Emergency / UPS / DG Supply"
+              >
+                Emergency
+              </button>
+            </div>
+          )}
+        </div>
+      </td>
+    );
+  };
+
+  // Render an individual load-group footer total cell
+  const renderLoadFooterCell = (col: InventoryColumn) => {
+    const total = columnTotals[col.key] || 0;
+    const split = powerToggleKeySet.has(col.key)
+      ? rawEmergencyTotals[col.key]
+      : col.key === 'tonnage'
+      ? tonnageSplit
+      : null;
+    const isTonnageCol = col.key === 'tonnage';
+    const fmt = (n: number) =>
+      isTonnageCol
+        ? `${Number(n.toFixed(2))} TR`
+        : Number.isInteger(n)
+        ? n
+        : Number(n.toFixed(2));
+    return (
+      <td
+        key={col.id}
+        className="py-2 px-2 border-r border-slate-300 dark:border-slate-800 text-right font-mono tabular-nums align-top"
+      >
+        <div className="font-bold text-emerald-700 dark:text-emerald-300 text-xs">{fmt(total)}</div>
+        {split && (
+          <div className="mt-0.5 space-y-0.5 text-[10px] leading-tight font-medium">
+            <div className="text-slate-700 dark:text-slate-300">Raw: {fmt(split.raw)}</div>
+            <div
+              className={
+                split.emergency > 0 ? 'text-amber-700 dark:text-amber-300' : 'text-slate-500'
+              }
+            >
+              Emg: {fmt(split.emergency)}
+            </div>
+          </div>
+        )}
+      </td>
+    );
+  };
+
+  // Compute Lux group-header range text
+  const luxRangeLabel = formatBadgeRange(schema.luxCols, '');
+  const hvacRangeLabel = formatBadgeRange(schema.hvacCols, '');
+  const hasSchemaCustomizations =
+    schema.deletedBuiltInCount > 0 || persisted.customColumns.length > 0;
 
   return (
     <div className="space-y-2.5">
@@ -1189,15 +1630,16 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
               title="Click to edit inventory title"
             />
 
-            <span className="hidden xl:inline text-[11px] text-slate-600 dark:text-slate-400 shrink-0">
-              IS:3646 · CFM · Cooling (<code className="text-emerald-700 dark:text-emerald-400 font-mono">H01–H30</code>)
+            <span className="hidden xl:inline text-[11px] text-slate-600 dark:text-slate-400 shrink-0 font-mono">
+              L:{schema.lightCols.length} · F:{schema.fanCols.length} · S:{schema.socketCols.length}{' '}
+              · AC:{schema.acCols.length}
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <button
               onClick={handleExportExcel}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-[11px] font-medium border border-slate-300 dark:border-slate-700 transition-colors whitespace-nowrap"
+              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-[11px] font-medium border border-slate-300 dark:border-slate-700 transition-colors whitespace-nowrap shrink-0"
               title="Download Inventory, Lux & Cooling Load Chart as Excel (.xlsx)"
             >
               <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -1206,8 +1648,8 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
 
             <button
               onClick={handleResetRows}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800/70 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white text-[11px] font-medium border border-slate-300 dark:border-slate-700/80 transition-colors whitespace-nowrap"
-              title="Reset inventory table"
+              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800/70 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white text-[11px] font-medium border border-slate-300 dark:border-slate-700/80 transition-colors whitespace-nowrap shrink-0"
+              title="Reset inventory table rows"
             >
               <RotateCcw className="w-3 h-3" />
               <span>Reset</span>
@@ -1215,7 +1657,7 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
 
             <button
               onClick={handleSubmit}
-              className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold border border-emerald-500 shadow-sm transition-all whitespace-nowrap"
+              className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold border border-emerald-500 shadow-sm transition-all whitespace-nowrap shrink-0"
               title="Submit Inventory & Open Building Load Calculation (Wattage Table)"
             >
               <Zap className="w-3.5 h-3.5" />
@@ -1225,26 +1667,40 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
           </div>
         </div>
 
-        {/* Row 2: Table Action Buttons & Floor Controls (All within Top Section) */}
+        {/* Row 2: Table Action Buttons & Floor Controls */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200 dark:border-slate-800/80">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               onClick={handleAddRow}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold border border-emerald-500 dark:border-emerald-400/40 shadow-xs transition-colors whitespace-nowrap"
+              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold border border-emerald-500 dark:border-emerald-400/40 shadow-xs transition-colors whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Add Row</span>
             </button>
 
+            {onSyncFromFloorPlan && floorPlanRooms.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onSyncFromFloorPlan(floorPlanRooms, 'smart')}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-50 hover:bg-blue-100 dark:bg-blue-600/20 dark:hover:bg-blue-600/30 text-blue-800 dark:text-blue-300 text-[11px] font-semibold border border-blue-300 dark:border-blue-500/40 transition-colors whitespace-nowrap shrink-0"
+                title="Update Inventory room labels and calculated areas from the Floor Plan Tracer"
+              >
+                <Compass className="w-3.5 h-3.5" />
+                <span>Sync Floor Plan ({floorPlanRooms.length})</span>
+              </button>
+            )}
+
             <button
               onClick={handleDeleteSelected}
               disabled={selectedIds.size === 0}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors whitespace-nowrap shrink-0 ${
                 selectedIds.size > 0
                   ? 'bg-rose-600 hover:bg-rose-500 text-white border-rose-500 dark:border-rose-400/40 shadow-xs'
                   : 'bg-slate-100 dark:bg-slate-800/60 text-slate-400 dark:text-slate-500 border-slate-200 dark:border-slate-800 cursor-not-allowed'
               }`}
-              title={selectedIds.size > 0 ? 'Delete selected rows' : 'Select rows using checkboxes to delete'}
+              title={
+                selectedIds.size > 0 ? 'Delete selected rows' : 'Select rows using checkboxes to delete'
+              }
             >
               <Trash2 className="w-3 h-3" />
               <span>Delete{selectedIds.size > 0 ? ` (${selectedIds.size})` : ''}</span>
@@ -1254,16 +1710,30 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
 
             <button
               onClick={() => setShowColumnSelector(!showColumnSelector)}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
                 showColumnSelector
                   ? 'bg-emerald-50 dark:bg-emerald-600/20 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/40'
                   : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700'
               }`}
-              title="Select which columns (H01–H30) to display in the table"
+              title="Show/hide columns, add columns in load groups, or restore defaults"
             >
               <Columns3 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-              <span>Columns ({visibleColumnIds.size}/{ALL_COLUMN_IDS.length})</span>
+              <span>
+                Columns ({visibleColumnIds.size}/{allSchemaColumnIds.length})
+              </span>
             </button>
+
+            {schema.deletedBuiltInCount > 0 && (
+              <button
+                type="button"
+                onClick={handleRestoreDefaultsTrigger}
+                className="flex items-center gap-1 px-2 py-1 rounded-md bg-amber-50 hover:bg-amber-100 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 text-[11px] font-semibold border border-amber-300 dark:border-amber-500/40 transition-colors whitespace-nowrap shrink-0"
+                title="Restore deleted default columns"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Restore ({schema.deletedBuiltInCount})</span>
+              </button>
+            )}
 
             <button
               onClick={() => setIsLuxRefModalOpen(true)}
@@ -1281,7 +1751,7 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                   .getElementById('cooling-load-chart-section')
                   ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
               }}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-cyan-50 dark:bg-cyan-500/15 hover:bg-cyan-100 dark:hover:bg-cyan-500/25 text-cyan-800 dark:text-cyan-300 text-[11px] font-semibold border border-cyan-300 dark:border-cyan-500/30 transition-colors whitespace-nowrap"
+              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-cyan-50 dark:bg-cyan-500/15 hover:bg-cyan-100 dark:hover:bg-cyan-500/25 text-cyan-800 dark:text-cyan-300 text-[11px] font-semibold border border-cyan-300 dark:border-cyan-500/30 transition-colors whitespace-nowrap shrink-0"
               title="Jump to Cooling Load Chart & CFM Sizing section"
             >
               <ThermometerSnowflake className="w-3 h-3" />
@@ -1290,7 +1760,7 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
 
             <button
               onClick={() => setShowLuxSettings(!showLuxSettings)}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
                 showLuxSettings
                   ? 'bg-slate-200 dark:bg-slate-700 text-slate-950 dark:text-white border-slate-400 dark:border-slate-600'
                   : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
@@ -1377,57 +1847,83 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
           </div>
         </div>
 
-        {/* Collapsible Column Selection Panel */}
+        {/* Inline Restore Defaults choice bar (avoids window.confirm) */}
+        {showRestorePrompt && (
+          <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-500/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-amber-950 dark:text-amber-200 font-medium">
+              Restore all built-in default columns? You also have{' '}
+              <strong>{persisted.customColumns.length}</strong> custom{' '}
+              {persisted.customColumns.length === 1 ? 'column' : 'columns'}.
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleRestoreDefaultsConfirm(true)}
+                className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold"
+              >
+                Keep Custom Columns
+              </button>
+              <button
+                type="button"
+                onClick={() => handleRestoreDefaultsConfirm(false)}
+                className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold"
+              >
+                Reset All Defaults
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowRestorePrompt(false)}
+                className="px-2 py-1 rounded bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 text-[11px] font-medium"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Collapsible Column Selection & Group Manager Panel */}
         {showColumnSelector && (
           <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/90 border border-emerald-300 dark:border-emerald-500/30 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2.5">
               <div className="flex items-center gap-2">
                 <Columns3 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                 <span className="font-semibold text-slate-950 dark:text-white">
-                  Column Selection ({visibleColumnIds.size} of {ALL_COLUMN_IDS.length} visible)
+                  Columns &amp; Load Groups ({visibleColumnIds.size} of {allSchemaColumnIds.length}{' '}
+                  visible)
                 </span>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => applyColumnPreset(ALL_COLUMN_IDS, 'All Columns')}
+                  onClick={() => applyColumnPreset(allSchemaColumnIds, 'All Columns')}
                   className="px-2.5 py-1 rounded bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-500/30 text-[11px] font-medium"
                 >
-                  Select All ({ALL_COLUMN_IDS.length})
+                  Select All ({allSchemaColumnIds.length})
                 </button>
                 <button
                   type="button"
                   onClick={() =>
                     applyColumnPreset(
                       [
-                        'inv_hdr_sl_no',
-                        'inv_hdr_floor',
-                        'inv_hdr_room',
-                        'inv_hdr_sqmt',
-                        'inv_hdr_sqft',
-                        ...HVAC_COLUMN_DEFS.map((c) => c.id),
-                        'inv_hdr_1200_ceiling_fan',
-                        'inv_hdr_1400_ceiling_fan',
-                        'inv_hdr_400_wall_fan',
-                        'inv_hdr_225_exhaust_fan',
-                        'inv_hdr_300_exhaust_fan',
-                        'inv_hdr_no_of_ac',
-                        'inv_hdr_tonnage',
+                        ...schema.coreCols.map((c) => c.id),
+                        ...schema.hvacCols.map((c) => c.id),
+                        ...schema.fanCols.map((c) => c.id),
+                        ...schema.acCols.map((c) => c.id),
                       ],
-                      'HVAC, CFM & Cooling Load'
+                      'HVAC, Fan & AC'
                     )
                   }
                   className="px-2.5 py-1 rounded bg-cyan-50 dark:bg-cyan-500/15 hover:bg-cyan-100 dark:hover:bg-cyan-500/25 text-cyan-800 dark:text-cyan-300 border border-cyan-300 dark:border-cyan-500/30 text-[11px] font-medium"
                 >
-                  HVAC, CFM &amp; Cooling Load
+                  HVAC, Fan &amp; AC
                 </button>
                 <button
                   type="button"
                   onClick={() =>
                     applyColumnPreset(
-                      ['inv_hdr_sl_no', 'inv_hdr_floor', 'inv_hdr_room', 'inv_hdr_sqmt', 'inv_hdr_sqft', ...LUX_COLUMN_DEFS.map((c) => c.id)],
-                      'Area & Lux Calc'
+                      [...schema.coreCols.map((c) => c.id), ...schema.luxCols.map((c) => c.id)],
+                      'Area & Lux Only'
                     )
                   }
                   className="px-2.5 py-1 rounded bg-amber-50 dark:bg-amber-500/15 hover:bg-amber-100 dark:hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30 text-[11px] font-medium"
@@ -1439,103 +1935,145 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                   onClick={() =>
                     applyColumnPreset(
                       [
-                        'inv_hdr_sl_no',
-                        'inv_hdr_floor',
-                        'inv_hdr_room',
-                        'inv_hdr_sqmt',
-                        'inv_hdr_sqft',
-                        ...LUX_COLUMN_DEFS.map((c) => c.id),
-                        'inv_hdr_20w_tube',
-                        'inv_hdr_40w_tube',
-                        'inv_hdr_36w_surface_light',
-                        'inv_hdr_20w_recess_light',
-                        'inv_hdr_36w_recess_light',
-                        'inv_hdr_20w_bulb_point',
+                        ...schema.coreCols.map((c) => c.id),
+                        ...schema.luxCols.map((c) => c.id),
+                        ...schema.lightCols.map((c) => c.id),
                       ],
-                      'Lights & Lux'
+                      'Light Load & Lux'
                     )
                   }
                   className="px-2.5 py-1 rounded bg-white dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-[11px] font-medium"
                 >
-                  Lights &amp; Lux
+                  Light Load &amp; Lux
                 </button>
                 <button
                   type="button"
                   onClick={() =>
                     applyColumnPreset(
-                      INVENTORY_COLUMNS.map((c) => c.id),
-                      'PDF Original (H01–H22)'
+                      [
+                        ...schema.coreCols.map((c) => c.id),
+                        ...schema.loadCols.map((c) => c.id),
+                      ],
+                      'All Load Groups'
                     )
                   }
                   className="px-2.5 py-1 rounded bg-white dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-[11px] font-medium"
                 >
-                  PDF Original (H01–H22)
+                  Load Groups Only
                 </button>
+                {hasSchemaCustomizations && (
+                  <button
+                    type="button"
+                    onClick={handleRestoreDefaultsTrigger}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-100 hover:bg-amber-200 dark:bg-amber-500/20 dark:hover:bg-amber-500/30 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-500/40 text-[11px] font-semibold"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Restore Defaults
+                  </button>
+                )}
               </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
-              {([
-                'Core & Area',
-                'Lux Calc (IS:3646)',
-                'CFM, Vent & Cooling Load',
-                'Lights',
-                'Fans & Exhaust',
-                'Sockets & Power',
-                'AC',
-              ] as const).map((groupName) => {
-                const groupCols = SELECTABLE_COLUMNS.filter((c) => c.group === groupName);
+              {GROUP_ORDER.map((group) => {
+                const groupCols = schema.getGroupCols(group);
                 const checkedCount = groupCols.filter((c) => visibleColumnIds.has(c.id)).length;
+                const isLoadGroup =
+                  group === 'light' || group === 'fan' || group === 'socket' || group === 'ac';
                 return (
-                  <div key={groupName} className="bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-800 rounded-lg p-2.5 space-y-2">
-                    <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800/80 pb-1.5">
-                      <span className="font-semibold text-[11px] uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                        {groupName}
+                  <div
+                    key={group}
+                    className="bg-white dark:bg-slate-900/80 border border-slate-300 dark:border-slate-800 rounded-lg p-2.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-1 border-b border-slate-200 dark:border-slate-800/80 pb-1.5">
+                      <span className="font-semibold text-[11px] uppercase tracking-wider text-slate-700 dark:text-slate-300 truncate">
+                        {GROUP_DISPLAY_LABEL[group]}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => toggleColumnGroup(groupName)}
-                        className="text-[10px] text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-300 font-medium"
-                      >
-                        {checkedCount === groupCols.length ? 'Uncheck' : 'Select'} ({checkedCount}/{groupCols.length})
-                      </button>
-                    </div>
-                    <div className="grid grid-cols-1 gap-1.5">
-                      {groupCols.map((col) => {
-                        const isChecked = visibleColumnIds.has(col.id);
-                        return (
-                          <label
-                            key={col.id}
-                            className={`flex items-center gap-2 px-2 py-1 rounded cursor-pointer border text-[11px] transition-colors ${
-                              isChecked
-                                ? 'bg-slate-50 dark:bg-slate-950/90 border-slate-300 dark:border-slate-700 text-slate-950 dark:text-white'
-                                : 'bg-transparent dark:bg-slate-950/30 border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-300'
-                            }`}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isLoadGroup && (
+                          <button
+                            type="button"
+                            onClick={() => setAddModalGroup(group)}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold"
+                            title={`Add column to ${GROUP_DISPLAY_LABEL[group]}`}
                           >
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              onChange={() => toggleColumnVisibility(col.id)}
-                              className="rounded border-slate-400 dark:border-slate-600 bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-500 focus:ring-emerald-500/40"
-                            />
-                            <span
-                              className={`font-mono text-[10px] px-1 rounded ${
-                                col.isLux
-                                  ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30'
-                                  : col.isHvac
-                                  ? 'bg-cyan-100 dark:bg-cyan-950/80 text-cyan-800 dark:text-cyan-300 border border-cyan-300 dark:border-cyan-500/30'
-                                  : 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-800 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-500/30'
+                            <Plus className="w-2.5 h-2.5" />
+                            Add
+                          </button>
+                        )}
+                        {groupCols.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => toggleColumnGroup(group)}
+                            className="text-[10px] text-emerald-700 dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-300 font-medium"
+                          >
+                            {checkedCount === groupCols.length ? 'Hide' : 'All'} ({checkedCount}/
+                            {groupCols.length})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {groupCols.length === 0 ? (
+                      <div className="py-2 text-center text-[11px] text-slate-500 dark:text-slate-400 space-y-1.5">
+                        <p className="italic">All columns removed</p>
+                        <button
+                          type="button"
+                          onClick={handleRestoreDefaultsTrigger}
+                          className="text-[10px] text-amber-700 dark:text-amber-300 underline font-medium"
+                        >
+                          Restore Defaults
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-1.5">
+                        {groupCols.map((col) => {
+                          const isChecked = visibleColumnIds.has(col.id);
+                          const spec = getColumnSpecSubLabel(col);
+                          return (
+                            <div
+                              key={col.id}
+                              className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded border text-[11px] transition-colors ${
+                                isChecked
+                                  ? 'bg-slate-50 dark:bg-slate-950/90 border-slate-300 dark:border-slate-700 text-slate-950 dark:text-white'
+                                  : 'bg-transparent dark:bg-slate-950/30 border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-300'
                               }`}
                             >
-                              {col.badgeId}
-                            </span>
-                            <span className="truncate" title={col.label}>
-                              {col.label}
-                            </span>
-                          </label>
-                        );
-                      })}
-                    </div>
+                              <label className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={() => toggleColumnVisibility(col.id)}
+                                  className="rounded border-slate-400 dark:border-slate-600 bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-500 focus:ring-emerald-500/40 shrink-0"
+                                />
+                                <span
+                                  className={`font-mono text-[10px] px-1 rounded border shrink-0 tabular-nums ${GROUP_BADGE_STYLE[col.group]}`}
+                                >
+                                  {col.badgeId}
+                                </span>
+                                <span
+                                  className="truncate"
+                                  title={spec ? `${col.label} (${spec})` : col.label}
+                                >
+                                  {col.label}
+                                </span>
+                              </label>
+                              {isLoadGroup && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteColumn(col)}
+                                  className="p-0.5 rounded text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 shrink-0"
+                                  title={`Delete ${col.badgeId} (${col.label})`}
+                                  aria-label={`Delete ${col.label}`}
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1551,12 +2089,14 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                 />
                 <span>Excel export includes only selected columns</span>
               </label>
-              <span>Row selection (SEL) &amp; reordering (DRAG) stay pinned on the left.</span>
+              <span>
+                Deleting a built-in column keeps saved room values safely in case you restore it.
+              </span>
             </div>
           </div>
         )}
 
-        {/* Collapsible Lux Design Parameters (UF, MF, Fixture Lumens) */}
+        {/* Collapsible Lux Design Parameters (UF, MF, Dynamic Light Fixtures) */}
         {showLuxSettings && (
           <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/90 border border-amber-300 dark:border-amber-500/30 space-y-3 text-xs animate-in fade-in duration-150">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
@@ -1580,9 +2120,15 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                   <span>Auto-fill fixture qty from Lux</span>
                 </label>
                 <div className="inline-flex items-center gap-1.5">
-                  <span className="text-[11px] text-slate-600 dark:text-slate-400">Default Fixture:</span>
+                  <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Default Fixture:
+                  </span>
                   <select
-                    value={luxSettings.preferredFixtureKey}
+                    value={
+                      lightingFixtureOptions.some((o) => o.key === luxSettings.preferredFixtureKey)
+                        ? luxSettings.preferredFixtureKey
+                        : lightingFixtureOptions[0]?.key || ''
+                    }
                     onChange={(e) =>
                       handleUpdateLuxSettings({
                         ...luxSettings,
@@ -1591,9 +2137,9 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                     }
                     className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-[11px] text-slate-950 dark:text-white"
                   >
-                    {LIGHTING_FIXTURE_OPTIONS.map((opt) => (
+                    {lightingFixtureOptions.map((opt) => (
                       <option key={opt.key} value={opt.key}>
-                        #{opt.badgeId} {opt.label}
+                        #{opt.badgeId} {opt.label} ({getFixtureLumens(opt.key, luxSettings, schema).toLocaleString()} lm)
                       </option>
                     ))}
                   </select>
@@ -1617,89 +2163,169 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
 
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
               <div>
-                <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">Utilization Factor (UF)</label>
+                <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">
+                  Utilization Factor (UF)
+                </label>
                 <input
                   type="number"
                   step="0.05"
                   min="0.1"
                   max="1"
                   value={luxSettings.utilizationFactor}
-                  onChange={(e) => handleUpdateLuxSettings({ ...luxSettings, utilizationFactor: parseFloat(e.target.value) || 0.8 })}
+                  onChange={(e) =>
+                    handleUpdateLuxSettings({
+                      ...luxSettings,
+                      utilizationFactor: parseFloat(e.target.value) || 0.8,
+                    })
+                  }
                   className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
                 />
               </div>
               <div>
-                <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">Maintenance Factor (MF)</label>
+                <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">
+                  Maintenance Factor (MF)
+                </label>
                 <input
                   type="number"
                   step="0.05"
                   min="0.1"
                   max="1"
                   value={luxSettings.maintenanceFactor}
-                  onChange={(e) => handleUpdateLuxSettings({ ...luxSettings, maintenanceFactor: parseFloat(e.target.value) || 0.8 })}
+                  onChange={(e) =>
+                    handleUpdateLuxSettings({
+                      ...luxSettings,
+                      maintenanceFactor: parseFloat(e.target.value) || 0.8,
+                    })
+                  }
                   className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
                 />
               </div>
-              <div>
-                <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">20W Tube (lm)</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={luxSettings.lumenPer20wTube}
-                  onChange={(e) => handleUpdateLuxSettings({ ...luxSettings, lumenPer20wTube: parseFloat(e.target.value) || 0 })}
-                  className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">40W Tube (lm)</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={luxSettings.lumenPer40wTube}
-                  onChange={(e) => handleUpdateLuxSettings({ ...luxSettings, lumenPer40wTube: parseFloat(e.target.value) || 0 })}
-                  className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">36W Surface (lm)</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={luxSettings.lumenPer36wSurface}
-                  onChange={(e) => handleUpdateLuxSettings({ ...luxSettings, lumenPer36wSurface: parseFloat(e.target.value) || 0 })}
-                  className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">20W Recess (lm)</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={luxSettings.lumenPer20wRecess}
-                  onChange={(e) => handleUpdateLuxSettings({ ...luxSettings, lumenPer20wRecess: parseFloat(e.target.value) || 0 })}
-                  className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">36W Recess (lm)</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={luxSettings.lumenPer36wRecess}
-                  onChange={(e) => handleUpdateLuxSettings({ ...luxSettings, lumenPer36wRecess: parseFloat(e.target.value) || 0 })}
-                  className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">20W Bulb (lm)</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={luxSettings.lumenPer20wBulb}
-                  onChange={(e) => handleUpdateLuxSettings({ ...luxSettings, lumenPer20wBulb: parseFloat(e.target.value) || 0 })}
-                  className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
-                />
-              </div>
+              {schema.byKey.tube20w && (
+                <div>
+                  <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">
+                    {schema.getBadge('tube20w')} 20W Tube (lm)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={luxSettings.lumenPer20wTube}
+                    onChange={(e) =>
+                      handleUpdateLuxSettings({
+                        ...luxSettings,
+                        lumenPer20wTube: parseFloat(e.target.value) || 0,
+                      })
+                    }
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
+                  />
+                </div>
+              )}
+              {schema.byKey.tube40w && (
+                <div>
+                  <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">
+                    {schema.getBadge('tube40w')} 40W Tube (lm)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={luxSettings.lumenPer40wTube}
+                    onChange={(e) =>
+                      handleUpdateLuxSettings({
+                        ...luxSettings,
+                        lumenPer40wTube: parseFloat(e.target.value) || 0,
+                      })
+                    }
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
+                  />
+                </div>
+              )}
+              {schema.byKey.surfaceLight36w && (
+                <div>
+                  <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">
+                    {schema.getBadge('surfaceLight36w')} 36W Surface (lm)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={luxSettings.lumenPer36wSurface}
+                    onChange={(e) =>
+                      handleUpdateLuxSettings({
+                        ...luxSettings,
+                        lumenPer36wSurface: parseFloat(e.target.value) || 0,
+                      })
+                    }
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
+                  />
+                </div>
+              )}
+              {schema.byKey.recessLight20w && (
+                <div>
+                  <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">
+                    {schema.getBadge('recessLight20w')} 20W Recess (lm)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={luxSettings.lumenPer20wRecess}
+                    onChange={(e) =>
+                      handleUpdateLuxSettings({
+                        ...luxSettings,
+                        lumenPer20wRecess: parseFloat(e.target.value) || 0,
+                      })
+                    }
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
+                  />
+                </div>
+              )}
+              {schema.byKey.recessLight36w && (
+                <div>
+                  <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">
+                    {schema.getBadge('recessLight36w')} 36W Recess (lm)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={luxSettings.lumenPer36wRecess}
+                    onChange={(e) =>
+                      handleUpdateLuxSettings({
+                        ...luxSettings,
+                        lumenPer36wRecess: parseFloat(e.target.value) || 0,
+                      })
+                    }
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
+                  />
+                </div>
+              )}
+              {schema.byKey.bulbPoint20w && (
+                <div>
+                  <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">
+                    {schema.getBadge('bulbPoint20w')} 20W Bulb (lm)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={luxSettings.lumenPer20wBulb}
+                    onChange={(e) =>
+                      handleUpdateLuxSettings({
+                        ...luxSettings,
+                        lumenPer20wBulb: parseFloat(e.target.value) || 0,
+                      })
+                    }
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 font-mono text-slate-950 dark:text-white"
+                  />
+                </div>
+              )}
+              {schema.lightCols
+                .filter((c) => c.isCustom)
+                .map((col) => (
+                  <div key={col.key}>
+                    <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1 truncate">
+                      {col.badgeId} {col.label} (lm)
+                    </label>
+                    <div className="px-2 py-1 rounded bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-500/30 font-mono text-amber-800 dark:text-amber-300 tabular-nums">
+                      {getEffectiveColumnLumens(col).toLocaleString()}
+                    </div>
+                  </div>
+                ))}
             </div>
           </div>
         )}
@@ -1711,37 +2337,49 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
               Rows: <strong className="text-slate-950 dark:text-white font-mono">{rows.length}</strong>
             </span>
             <span>
-              Selected: <strong className="text-rose-700 dark:text-rose-400 font-mono">{selectedIds.size}</strong>
-            </span>
-            <span>
-              Area: <strong className="text-emerald-700 dark:text-emerald-300 font-mono">{luxTotals.totalAreaSqm.toFixed(2)} m²</strong>
-            </span>
-            <span>
-              Req. Lumens: <strong className="text-amber-700 dark:text-amber-300 font-mono">{Math.round(luxTotals.totalRequiredDesignLumens).toLocaleString()} lm</strong>
-            </span>
-            <span>
-              Installed: <strong className="text-cyan-700 dark:text-cyan-300 font-mono">{Math.round(luxTotals.totalInstalledLumens).toLocaleString()} lm</strong>
-            </span>
-            <span>
-              H17–H21 Emg:{' '}
-              <strong className="text-amber-700 dark:text-amber-300 font-mono tabular-nums">
-                {RAW_EMERGENCY_KEYS.reduce(
-                  (sum, k) => sum + rawEmergencyTotals[k].emergency,
-                  0
-                )}{' '}
-                pts
+              Selected:{' '}
+              <strong className="text-rose-700 dark:text-rose-400 font-mono">
+                {selectedIds.size}
               </strong>
             </span>
             <span>
-              AC:{' '}
-              <strong className="text-slate-800 dark:text-slate-200 font-mono tabular-nums">
-                Raw {tonnageSplit.raw.toFixed(1)} TR
-              </strong>{' '}
-              ·{' '}
-              <strong className="text-amber-700 dark:text-amber-300 font-mono tabular-nums">
-                Emg {tonnageSplit.emergency.toFixed(1)} TR
+              Area:{' '}
+              <strong className="text-emerald-700 dark:text-emerald-300 font-mono">
+                {luxTotals.totalAreaSqm.toFixed(2)} m²
               </strong>
             </span>
+            <span>
+              Req. Lumens:{' '}
+              <strong className="text-amber-700 dark:text-amber-300 font-mono">
+                {Math.round(luxTotals.totalRequiredDesignLumens).toLocaleString()} lm
+              </strong>
+            </span>
+            <span>
+              Installed:{' '}
+              <strong className="text-cyan-700 dark:text-cyan-300 font-mono">
+                {Math.round(luxTotals.totalInstalledLumens).toLocaleString()} lm
+              </strong>
+            </span>
+            {schema.powerToggleCols.length > 0 && (
+              <span>
+                {schema.rawEmgRangeLabel} Emg:{' '}
+                <strong className="text-amber-700 dark:text-amber-300 font-mono tabular-nums">
+                  {totalEmergencyPts} pts
+                </strong>
+              </span>
+            )}
+            {schema.byKey.tonnage && (
+              <span>
+                AC:{' '}
+                <strong className="text-slate-800 dark:text-slate-200 font-mono tabular-nums">
+                  Raw {tonnageSplit.raw.toFixed(1)} TR
+                </strong>{' '}
+                ·{' '}
+                <strong className="text-amber-700 dark:text-amber-300 font-mono tabular-nums">
+                  Emg {tonnageSplit.emergency.toFixed(1)} TR
+                </strong>
+              </span>
+            )}
           </div>
           <span className="text-[11px] text-slate-500 hidden md:flex items-center gap-1">
             <GripVertical className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
@@ -1750,16 +2388,18 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
         </div>
       </div>
 
-      {/* Scrollable Inventory + Lux Calculation Data Table */}
+      {/* Scrollable Two-Tier Grouped Inventory Data Table */}
       <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl shadow-xs dark:shadow-md overflow-hidden">
-        <div className="overflow-x-auto max-h-[calc(100vh-235px)] min-h-[380px] overflow-y-auto">
+        <div className="overflow-x-auto max-h-[calc(100vh-245px)] min-h-[380px] overflow-y-auto">
           <table className="w-full text-left text-xs border-collapse">
             <thead className="bg-slate-100 dark:bg-slate-950 text-slate-800 dark:text-slate-200 sticky top-0 z-20 shadow-xs">
+              {/* Row 1: Group Banner Headers */}
               <tr>
-                {/* Selection Checkbox Header */}
                 <th
                   id="inv_hdr_select"
-                  className="py-2.5 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 text-center w-12 bg-slate-100 dark:bg-slate-950 sticky left-0 z-30"
+                  rowSpan={2}
+                  style={{ left: 0, width: SEL_COL_PX, minWidth: SEL_COL_PX, maxWidth: SEL_COL_PX }}
+                  className="py-2.5 px-1.5 border-b border-r border-slate-300 dark:border-slate-800 text-center bg-slate-100 dark:bg-slate-950 sticky z-40"
                   title="Select rows to delete"
                 >
                   <button
@@ -1777,11 +2417,19 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                   <span className="block text-[9px] font-mono text-slate-500 mt-0.5">SEL</span>
                 </th>
 
-                {/* Drag Handle Header */}
                 <th
                   id="inv_hdr_reorder"
-                  className="py-2.5 px-2 border-b border-r border-slate-300 dark:border-slate-800 text-center w-20 bg-slate-100 dark:bg-slate-950 sticky left-12 z-30"
-                  title="Drag up or down to change serial no"
+                  rowSpan={2}
+                  style={{
+                    left: SEL_COL_PX,
+                    width: ORDER_COL_PX,
+                    minWidth: ORDER_COL_PX,
+                    maxWidth: ORDER_COL_PX,
+                  }}
+                  className={`py-2.5 px-1.5 border-b border-r border-slate-300 dark:border-slate-800 text-center bg-slate-100 dark:bg-slate-950 sticky z-40 ${
+                    coreStickyLayout.lastKey === null ? FROZEN_EDGE_SHADOW : ''
+                  }`}
+                  title="Drag up or down to change serial no within a floor"
                 >
                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400 block">
                     Order
@@ -1789,238 +2437,179 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                   <span className="block text-[9px] font-mono text-slate-500 mt-0.5">DRAG</span>
                 </th>
 
-                {/* Core / Area Columns (subset of H01 - H04) */}
-                {visibleCoreCols.map((col) => (
-                  <th
-                    key={col.id}
-                    id={col.id}
-                    data-header-id={col.badgeId}
-                    className={`py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top ${col.minWidth} ${
-                      col.key === 'slNo' ? 'text-center' : ''
-                    }`}
-                    title={`Header ID: ${col.badgeId} (${col.id}) — ${col.label}`}
-                  >
-                    <div className="flex flex-col gap-1">
-                      <span className="inline-flex items-center gap-0.5 self-start px-1.5 py-0.2 rounded bg-emerald-100 dark:bg-emerald-950/90 text-emerald-800 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-500/30 font-mono text-[10px] font-bold">
-                        <Hash className="w-2.5 h-2.5" />
-                        {col.badgeId}
-                      </span>
-                      <span className="font-semibold text-[11px] leading-tight text-slate-950 dark:text-white">
-                        {col.label}
-                      </span>
-                    </div>
-                  </th>
-                ))}
+                {GROUP_ORDER.map((group) => {
+                  const visCols = getVisibleColsForGroup(group);
+                  const allGroupCols = schema.getGroupCols(group);
+                  const isLoadGroup =
+                    group === 'light' || group === 'fan' || group === 'socket' || group === 'ac';
 
-                {/* Lux Room Category & Requirement Calculation Columns (subset of H23 - H27) */}
-                {visibleColumnIds.has('inv_hdr_lux_category') && (
-                  <th
-                    id="inv_hdr_lux_category"
-                    data-header-id="H23"
-                    className="py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top min-w-[230px] bg-amber-50 dark:bg-amber-950/20"
-                    title="Header ID: H23 — Room classification as per IS:3646 (Part II) - 1966"
-                  >
-                    <div className="flex flex-col gap-1">
-                      <span className="inline-flex items-center gap-0.5 self-start px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-950/90 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/40 font-mono text-[10px] font-bold">
-                        <Hash className="w-2.5 h-2.5" />
-                        H23
-                      </span>
-                      <span className="font-semibold text-[11px] leading-tight text-amber-900 dark:text-amber-200">
-                        Lux Room Category (IS:3646)
-                      </span>
-                    </div>
-                  </th>
-                )}
+                  const colSpan =
+                    visCols.length > 0 ? visCols.length : isLoadGroup && allGroupCols.length === 0 ? 1 : 0;
+                  if (colSpan === 0) return null;
 
-                {visibleColumnIds.has('inv_hdr_target_lux') && (
-                  <th
-                    id="inv_hdr_target_lux"
-                    data-header-id="H24"
-                    className="py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top min-w-[96px] bg-amber-50 dark:bg-amber-950/20"
-                    title="Header ID: H24 — Target Illumination in Lux"
-                  >
-                    <div className="flex flex-col gap-1">
-                      <span className="inline-flex items-center gap-0.5 self-start px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-950/90 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/40 font-mono text-[10px] font-bold">
-                        <Hash className="w-2.5 h-2.5" />
-                        H24
-                      </span>
-                      <span className="font-semibold text-[11px] leading-tight text-amber-900 dark:text-amber-200">
-                        Target Lux (lx)
-                      </span>
-                    </div>
-                  </th>
-                )}
+                  const rangeText =
+                    group === 'core'
+                      ? 'H01–H04'
+                      : group === 'lux'
+                      ? luxRangeLabel
+                      : group === 'hvac'
+                      ? hvacRangeLabel
+                      : formatBadgeRange(allGroupCols, '');
 
-                {visibleColumnIds.has('inv_hdr_req_lumens') && (
-                  <th
-                    id="inv_hdr_req_lumens"
-                    data-header-id="H25"
-                    className="py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top min-w-[130px] bg-amber-50 dark:bg-amber-950/20 text-right"
-                    title="Header ID: H25 — Required Lumens based on Room Area & Lux"
-                  >
-                    <div className="flex flex-col gap-1 items-end">
-                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-950/90 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/40 font-mono text-[10px] font-bold">
-                        <Hash className="w-2.5 h-2.5" />
-                        H25
-                      </span>
-                      <span className="font-semibold text-[11px] leading-tight text-amber-900 dark:text-amber-200">
-                        Req. Lumens (Area)
-                      </span>
-                    </div>
-                  </th>
-                )}
+                  const isCorePinned = group === 'core';
 
-                {visibleColumnIds.has('inv_hdr_installed_lux') && (
-                  <th
-                    id="inv_hdr_installed_lux"
-                    data-header-id="H26"
-                    className="py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top min-w-[130px] bg-amber-50 dark:bg-amber-950/20 text-right"
-                    title="Header ID: H26 — Installed Lumens & Achieved Lux from Room Fixtures"
-                  >
-                    <div className="flex flex-col gap-1 items-end">
-                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-950/90 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/40 font-mono text-[10px] font-bold">
-                        <Hash className="w-2.5 h-2.5" />
-                        H26
-                      </span>
-                      <span className="font-semibold text-[11px] leading-tight text-amber-900 dark:text-amber-200">
-                        Achieved Lux / lm
-                      </span>
-                    </div>
-                  </th>
-                )}
+                  return (
+                    <th
+                      key={`grp-${group}`}
+                      colSpan={colSpan}
+                      style={
+                        isCorePinned
+                          ? { left: SEL_COL_PX + ORDER_COL_PX }
+                          : undefined
+                      }
+                      className={`py-1.5 px-2 border-b border-r border-slate-300 dark:border-slate-700/90 text-left ${GROUP_HEADER_SURFACE[group]} ${
+                        isCorePinned
+                          ? `sticky z-40 bg-emerald-100 dark:bg-emerald-950 ${FROZEN_EDGE_SHADOW}`
+                          : ''
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5 min-w-0">
+                          {isLoadGroup && LOAD_GROUP_ICON[group]}
+                          <span className="text-[10px] font-extrabold uppercase tracking-wider">
+                            {GROUP_DISPLAY_LABEL[group]}
+                          </span>
+                          <span className="font-mono text-[9px] font-bold px-1.5 py-0.2 rounded bg-white/70 dark:bg-slate-950/60 border border-black/10 dark:border-white/15 tabular-nums">
+                            {allGroupCols.length > 0 ? rangeText : '0'}
+                          </span>
+                          {isCorePinned && (
+                            <span className="text-[9px] font-medium opacity-75">Pinned</span>
+                          )}
+                        </div>
 
-                {/* Lux Gap / Status */}
-                {visibleColumnIds.has('inv_hdr_lux_status') && (
-                  <th
-                    id="inv_hdr_lux_status"
-                    data-header-id="H27"
-                    className="py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top min-w-[140px] bg-amber-50 dark:bg-amber-950/20"
-                    title="Header ID: H27 — Illumination Compliance Status"
-                  >
-                    <div className="flex flex-col gap-1">
-                      <span className="inline-flex items-center gap-0.5 self-start px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-950/90 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/40 font-mono text-[10px] font-bold">
-                        <Hash className="w-2.5 h-2.5" />
-                        H27
-                      </span>
-                      <span className="font-semibold text-[11px] leading-tight text-amber-900 dark:text-amber-200">
-                        Lux Gap / Status
-                      </span>
-                    </div>
-                  </th>
-                )}
+                        {isLoadGroup && (
+                          <button
+                            type="button"
+                            onClick={() => setAddModalGroup(group)}
+                            className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-semibold transition-colors shrink-0 ${GROUP_ADD_BTN_STYLE[group]}`}
+                            title={`Add column to ${GROUP_DISPLAY_LABEL[group]}`}
+                          >
+                            <Plus className="w-2.5 h-2.5" />
+                            <span>Add</span>
+                          </button>
+                        )}
+                      </div>
+                    </th>
+                  );
+                })}
+              </tr>
 
-                {/* H28 - H30: AC Requirement, CFM & Vent Mode, Cooling Load */}
-                {visibleColumnIds.has('inv_hdr_ac_required') && (
-                  <th
-                    id="inv_hdr_ac_required"
-                    data-header-id="H28"
-                    className="py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top min-w-[110px] bg-cyan-50 dark:bg-cyan-950/25"
-                    title="Header ID: H28 — Select whether room requires AC (updates #H21-#H22)"
-                  >
-                    <div className="flex flex-col gap-1">
-                      <span className="inline-flex items-center gap-0.5 self-start px-1.5 py-0.2 rounded bg-cyan-100 dark:bg-cyan-950/90 text-cyan-800 dark:text-cyan-300 border border-cyan-300 dark:border-cyan-500/40 font-mono text-[10px] font-bold">
-                        <Hash className="w-2.5 h-2.5" />
-                        H28
-                      </span>
-                      <span className="font-semibold text-[11px] leading-tight text-cyan-900 dark:text-cyan-200">
-                        AC Required?
-                      </span>
-                    </div>
-                  </th>
-                )}
-
-                {visibleColumnIds.has('inv_hdr_cfm_vent') && (
-                  <th
-                    id="inv_hdr_cfm_vent"
-                    data-header-id="H29"
-                    className="py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top min-w-[165px] bg-cyan-50 dark:bg-cyan-950/25"
-                    title="Header ID: H29 — Room-wise CFM & Toilet Ventilation mode (updates #H10-#H14)"
-                  >
-                    <div className="flex flex-col gap-1">
-                      <span className="inline-flex items-center gap-0.5 self-start px-1.5 py-0.2 rounded bg-cyan-100 dark:bg-cyan-950/90 text-cyan-800 dark:text-cyan-300 border border-cyan-300 dark:border-cyan-500/40 font-mono text-[10px] font-bold">
-                        <Hash className="w-2.5 h-2.5" />
-                        H29
-                      </span>
-                      <span className="font-semibold text-[11px] leading-tight text-cyan-900 dark:text-cyan-200">
-                        CFM &amp; Vent Mode
-                      </span>
-                    </div>
-                  </th>
-                )}
-
-                {visibleColumnIds.has('inv_hdr_cooling_load') && (
-                  <th
-                    id="inv_hdr_cooling_load"
-                    data-header-id="H30"
-                    className="py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top min-w-[135px] bg-cyan-50 dark:bg-cyan-950/25 text-right"
-                    title="Header ID: H30 — Calculated Room Cooling Load TR & BTU/hr (updates #H21-#H22)"
-                  >
-                    <div className="flex flex-col gap-1 items-end">
-                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-cyan-100 dark:bg-cyan-950/90 text-cyan-800 dark:text-cyan-300 border border-cyan-300 dark:border-cyan-500/40 font-mono text-[10px] font-bold">
-                        <Hash className="w-2.5 h-2.5" />
-                        H30
-                      </span>
-                      <span className="font-semibold text-[11px] leading-tight text-cyan-900 dark:text-cyan-200">
-                        Cooling Load (TR)
-                      </span>
-                    </div>
-                  </th>
-                )}
-
-                {/* Remaining Inventory Columns (subset of H05 - H22; #H17-#H21 have Raw/Emergency toggle) */}
-                {visibleRemainingCols.map((col) => {
-                  const hasPowerToggle = isRawEmergencyKey(col.key);
-                  const powerKey = hasPowerToggle ? (col.key as RawEmergencyColumnKey) : null;
-                  const emgRoomCount = powerKey ? rawEmergencyTotals[powerKey].emergencyRooms : 0;
+              {/* Row 2: Individual Column Headers */}
+              <tr>
+                {/* Core & Area (Sticky Left Pinned) */}
+                {visibleCoreCols.map((col) => {
+                  const leftPx = coreStickyLayout.leftMap[col.key] ?? 0;
+                  const widthPx = coreStickyLayout.widthMap[col.key] ?? 100;
+                  const isEdge = col.key === coreStickyLayout.lastKey;
                   return (
                     <th
                       key={col.id}
                       id={col.id}
                       data-header-id={col.badgeId}
-                      className={`py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top ${col.minWidth}`}
-                      title={`Header ID: ${col.badgeId} (${col.id}) — ${col.label}${
-                        hasPowerToggle ? ' (Per-room Raw / Emergency toggle)' : ''
-                      }`}
+                      style={{
+                        left: leftPx,
+                        width: widthPx,
+                        minWidth: widthPx,
+                        maxWidth: widthPx,
+                      }}
+                      className={`py-2 px-2 border-b border-r border-slate-300 dark:border-slate-800 align-top sticky z-40 bg-emerald-50 dark:bg-slate-950 ${
+                        col.key === 'slNo' ? 'text-center' : ''
+                      } ${isEdge ? FROZEN_EDGE_SHADOW : ''}`}
+                      title={`Pinned Header ID: ${col.badgeId} (${col.id}) — ${col.label}`}
                     >
-                      <div className="flex flex-col gap-1">
-                        <span className="inline-flex items-center gap-0.5 self-start px-1.5 py-0.2 rounded bg-emerald-100 dark:bg-emerald-950/90 text-emerald-800 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-500/30 font-mono text-[10px] font-bold">
+                      <div className={`flex flex-col gap-1 ${col.key === 'slNo' ? 'items-center' : ''}`}>
+                        <span
+                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded border font-mono text-[10px] font-bold tabular-nums ${GROUP_BADGE_STYLE.core}`}
+                        >
                           <Hash className="w-2.5 h-2.5" />
                           {col.badgeId}
                         </span>
-                        <span className="font-semibold text-[11px] leading-tight text-slate-950 dark:text-white">
+                        <span className="font-semibold text-[11px] leading-tight text-slate-950 dark:text-white truncate max-w-full">
                           {col.label}
                         </span>
-                        {powerKey && (
-                          <div className="inline-flex items-center self-start p-0.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700/90 mt-0.5">
-                            <button
-                              type="button"
-                              onClick={() => handleColumnPowerSourceAll(powerKey, col.label, 'raw')}
-                              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold transition-colors ${
-                                emgRoomCount === 0
-                                  ? 'bg-slate-700 text-white'
-                                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white'
-                              }`}
-                              title={`Set all rooms' ${col.label} to Raw supply`}
-                            >
-                              All Raw
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleColumnPowerSourceAll(powerKey, col.label, 'emergency')}
-                              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold transition-colors ${
-                                emgRoomCount === rows.length && rows.length > 0
-                                  ? 'bg-amber-600 text-white'
-                                  : 'text-amber-800 dark:text-amber-300/80 hover:text-amber-950 dark:hover:text-amber-200'
-                              }`}
-                              title={`Set all rooms' ${col.label} to Emergency supply`}
-                            >
-                              All Emergency
-                            </button>
-                          </div>
-                        )}
                       </div>
                     </th>
                   );
+                })}
+
+                {/* Lux Calc (LX1..LX5) */}
+                {visibleLuxCols.map((col) => {
+                  const isRight = col.key === 'req_lumens' || col.key === 'installed_lux';
+                  return (
+                    <th
+                      key={col.id}
+                      id={col.id}
+                      data-header-id={col.badgeId}
+                      className={`py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top ${col.minWidth} ${
+                        isRight ? 'text-right' : ''
+                      } ${GROUP_COL_SUB_BG.lux}`}
+                      title={`Header ID: ${col.badgeId} — ${col.label}`}
+                    >
+                      <div className={`flex flex-col gap-1 ${isRight ? 'items-end' : ''}`}>
+                        <span
+                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded border font-mono text-[10px] font-bold tabular-nums ${GROUP_BADGE_STYLE.lux}`}
+                        >
+                          <Hash className="w-2.5 h-2.5" />
+                          {col.badgeId}
+                        </span>
+                        <span className="font-semibold text-[11px] leading-tight text-amber-900 dark:text-amber-200">
+                          {col.label}
+                        </span>
+                      </div>
+                    </th>
+                  );
+                })}
+
+                {/* HVAC / CFM & Cooling Load (HV1..HV3) */}
+                {visibleHvacCols.map((col) => {
+                  const isRight = col.key === 'cooling_load';
+                  const tooltip =
+                    col.key === 'ac_required'
+                      ? `ID: ${col.badgeId} — Select whether room requires AC (updates ${schema.acRange})`
+                      : col.key === 'cfm_vent'
+                      ? `ID: ${col.badgeId} — Room CFM & Toilet Ventilation mode (updates ${schema.fanRange})`
+                      : `ID: ${col.badgeId} — Calculated Room Cooling Load TR & BTU/hr (updates ${schema.acRange})`;
+                  return (
+                    <th
+                      key={col.id}
+                      id={col.id}
+                      data-header-id={col.badgeId}
+                      className={`py-2 px-2.5 border-b border-r border-slate-300 dark:border-slate-800 align-top ${col.minWidth} ${
+                        isRight ? 'text-right' : ''
+                      } ${GROUP_COL_SUB_BG.hvac}`}
+                      title={tooltip}
+                    >
+                      <div className={`flex flex-col gap-1 ${isRight ? 'items-end' : ''}`}>
+                        <span
+                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded border font-mono text-[10px] font-bold tabular-nums ${GROUP_BADGE_STYLE.hvac}`}
+                        >
+                          <Hash className="w-2.5 h-2.5" />
+                          {col.badgeId}
+                        </span>
+                        <span className="font-semibold text-[11px] leading-tight text-cyan-900 dark:text-cyan-200">
+                          {col.label}
+                        </span>
+                      </div>
+                    </th>
+                  );
+                })}
+
+                {/* Grouped Load Headers (Light / Fan / Socket / AC) */}
+                {LOAD_GROUPS.map((group) => {
+                  const allGroupCols = schema.getGroupCols(group);
+                  const visCols = getVisibleColsForGroup(group);
+                  if (allGroupCols.length === 0) return renderEmptyGroupSubHeader(group);
+                  return visCols.map((col) => renderLoadColumnHeader(col));
                 })}
               </tr>
             </thead>
@@ -2029,7 +2618,7 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
               {displayedRowEntries.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={visibleColumnIds.size + 2}
+                    colSpan={totalRenderedDataCols + 2}
                     className="py-12 px-4 text-center text-slate-600 dark:text-slate-400"
                   >
                     <p className="mb-3">
@@ -2042,158 +2631,282 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                       className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
                     >
                       <Plus className="w-4 h-4" />
-                      <span>{floorFilter !== 'ALL' ? `Add Room to ${floorFilter}` : 'Add First Row'}</span>
+                      <span>
+                        {floorFilter !== 'ALL' ? `Add Room to ${floorFilter}` : 'Add First Row'}
+                      </span>
                     </button>
                   </td>
                 </tr>
               ) : (
-                displayedRowEntries.map(({ row, origIdx }) => {
-                  const idx = origIdx;
-                  const isSelected = selectedIds.has(row.id);
-                  const isDragging = draggedIndex === idx;
-                  const isDragOver = dragOverIndex === idx && draggedIndex !== idx;
-                  const calc = rowLuxCalcs[idx];
-                  const hCalc = rowHvacCalcs[idx];
-                  const luxRef = getLuxReferenceById(row.luxCategoryId);
-                  const resolvedLuxId = luxRef?.id || '';
-                  const currentFloor = row.floor || 'Ground Floor';
+                floorGroups.map(({ floorName, entries, theme }) => {
+                  const floorSqm = entries.reduce((s, { origIdx }) => s + (rowLuxCalcs[origIdx]?.areaSqm || 0), 0);
+                  const floorSqft = floorSqm * 10.7639104;
+                  const floorReqLumens = entries.reduce((s, { origIdx }) => s + (rowLuxCalcs[origIdx]?.requiredDesignLumens || 0), 0);
+                  const floorInstLumens = entries.reduce((s, { origIdx }) => s + (rowLuxCalcs[origIdx]?.installedLumens || 0), 0);
+                  const floorAcRooms = entries.filter(({ origIdx }) => rowHvacCalcs[origIdx]?.acEnabled).length;
+                  const floorCfm = entries.reduce((s, { origIdx }) => s + (rowHvacCalcs[origIdx]?.requiredCfm || 0), 0);
+                  const floorTr = entries.reduce((s, { origIdx }) => s + (rowHvacCalcs[origIdx]?.calculatedTr || 0), 0);
+                  const nonPinnedSpan = Math.max(
+                    0,
+                    totalRenderedDataCols + 2 - coreStickyLayout.totalPinnedCols
+                  );
+
+                  const getFloorColTotal = (key: string) =>
+                    entries.reduce((sum, { row }) => {
+                      const v = parseFloat(getRowCellValue(row, key));
+                      return sum + (isNaN(v) ? 0 : v);
+                    }, 0);
+
+                  const getFloorColSplit = (key: string) => {
+                    const colDef = schema.byKey[key];
+                    let raw = 0;
+                    let emergency = 0;
+                    for (const { row } of entries) {
+                      const v = parseFloat(
+                        key === 'tonnage' ? row.tonnage || '' : getRowCellValue(row, key)
+                      );
+                      const numeric = isNaN(v) ? 0 : v;
+                      const mode = getRowPowerSource(
+                        row,
+                        key === 'tonnage' ? 'noOfAc' : key,
+                        key === 'tonnage' ? schema.byKey.noOfAc : colDef
+                      );
+                      if (mode === 'emergency') emergency += numeric;
+                      else raw += numeric;
+                    }
+                    return { raw, emergency };
+                  };
 
                   return (
-                    <tr
-                      key={row.id}
-                      onDragOver={(e) => handleDragOver(idx, e)}
-                      onDrop={(e) => handleDrop(idx, e)}
-                      onDragEnd={handleDragEnd}
-                      className={`transition-colors ${
-                        isDragging
-                          ? 'opacity-40 bg-slate-200 dark:bg-slate-800'
-                          : isDragOver
-                          ? 'bg-emerald-50 dark:bg-emerald-950/40 ring-2 ring-inset ring-emerald-500/70'
-                          : isSelected
-                          ? 'bg-rose-50 dark:bg-rose-950/25 hover:bg-rose-100/70 dark:hover:bg-rose-950/35'
-                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                      }`}
-                    >
-                      {/* Selection Checkbox */}
-                      <td className="py-1.5 px-2.5 border-r border-slate-200 dark:border-slate-800/80 text-center bg-white dark:bg-slate-900 sticky left-0 z-10">
-                        <button
-                          type="button"
-                          onClick={() => toggleRowSelection(row.id)}
-                          className="text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 inline-flex items-center justify-center p-1"
-                          title={isSelected ? 'Unselect row' : 'Select row for deletion'}
+                    <React.Fragment key={`floor-group-${floorName}`}>
+                      {/* Color-coded Floor Group Header Banner */}
+                      <tr className={`${theme.bannerBg} border-t border-b ${theme.bannerBorder}`}>
+                        <td
+                          colSpan={coreStickyLayout.totalPinnedCols}
+                          style={{
+                            left: 0,
+                            width: coreStickyLayout.totalWidth,
+                            minWidth: coreStickyLayout.totalWidth,
+                          }}
+                          className={`py-1.5 px-3 sticky z-20 border-r ${theme.bannerBorder} ${theme.bannerBg} ${FROZEN_EDGE_SHADOW}`}
                         >
-                          {isSelected ? (
-                            <CheckSquare className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-                          ) : (
-                            <Square className="w-4 h-4" />
-                          )}
-                        </button>
-                      </td>
-
-                      {/* Drag Handle + Up/Down Arrows */}
-                      <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900 sticky left-12 z-10">
-                        <div className="flex items-center justify-center gap-0.5">
-                          <span
-                            draggable={floorFilter === 'ALL'}
-                            onDragStart={(e) => handleDragStart(idx, e)}
-                            className={`p-1 rounded ${
-                              floorFilter === 'ALL'
-                                ? 'cursor-grab active:cursor-grabbing text-slate-500 dark:text-slate-400 hover:text-emerald-700 dark:hover:text-emerald-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                : 'text-slate-300 dark:text-slate-600 cursor-not-allowed'
-                            }`}
-                            title={
-                              floorFilter === 'ALL'
-                                ? 'Drag up or down to reorder'
-                                : 'Show All Floors to reorder rows'
-                            }
-                          >
-                            <GripVertical className="w-4 h-4" />
-                          </span>
-                          <div className="flex flex-col">
+                          <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                            <div className="inline-flex items-center gap-2 min-w-0">
+                              <span
+                                className={`w-2.5 h-2.5 rounded-sm shrink-0 ${theme.swatch}`}
+                                aria-hidden="true"
+                              />
+                              <span className={`text-xs font-bold ${theme.bannerText}`}>
+                                {floorName}
+                              </span>
+                              <span className={`text-[11px] font-mono tabular-nums ${theme.bannerMetaText}`}>
+                                {entries.length} {entries.length === 1 ? 'room' : 'rooms'} · {floorSqm.toFixed(2)} m² ({floorSqft.toFixed(0)} sq.ft)
+                              </span>
+                            </div>
                             <button
                               type="button"
-                              onClick={() => moveRow(idx, -1)}
-                              disabled={floorFilter !== 'ALL' || idx === 0}
-                              className="text-slate-500 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white disabled:opacity-25 p-0.5"
-                              title="Move up"
+                              onClick={() => handleAddRowToFloor(floorName)}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-semibold transition-colors whitespace-nowrap shrink-0 ${theme.addBtn}`}
+                              title={`Add a new room directly to ${floorName}`}
                             >
-                              <ArrowUp className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => moveRow(idx, 1)}
-                              disabled={floorFilter !== 'ALL' || idx === rows.length - 1}
-                              className="text-slate-500 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white disabled:opacity-25 p-0.5"
-                              title="Move down"
-                            >
-                              <ArrowDown className="w-3 h-3" />
+                              <Plus className="w-2.5 h-2.5" />
+                              <span>Add Room</span>
                             </button>
                           </div>
-                        </div>
-                      </td>
-
-                      {/* Core / Area Columns (subset of Sl.no., Floor, Room, SQMT, Sqft) */}
-                      {visibleCoreCols.map((col) => {
-                        if (col.key === 'slNo') {
-                          return (
-                            <td
-                              key={col.id}
-                              headers={col.id}
-                              className="py-1.5 px-2.5 border-r border-slate-200 dark:border-slate-800/80 text-center font-mono font-bold text-emerald-700 dark:text-emerald-400"
-                            >
-                              {idx + 1}
-                            </td>
-                          );
-                        }
-
-                        if (col.key === 'floor') {
-                          return (
-                            <td
-                              key={col.id}
-                              headers={col.id}
-                              className="p-1 border-r border-slate-200 dark:border-slate-800/80"
-                            >
-                              <select
-                                value={currentFloor}
-                                onChange={(e) => handleCellChange(row.id, 'floor', e.target.value)}
-                                className="w-full bg-white dark:bg-slate-950/90 hover:bg-slate-50 dark:hover:bg-slate-950 border border-slate-300 dark:border-slate-800 focus:border-emerald-500 rounded px-2 py-1.5 text-xs text-emerald-800 dark:text-emerald-200 focus:outline-none transition-colors"
-                              >
-                                {!FLOOR_OPTIONS.includes(currentFloor) && (
-                                  <option value={currentFloor}>{currentFloor}</option>
-                                )}
-                                {FLOOR_OPTIONS.map((f) => (
-                                  <option key={f} value={f}>
-                                    {f}
-                                  </option>
-                                ))}
-                              </select>
-                            </td>
-                          );
-                        }
-
-                        const fieldKey = col.key;
-                        return (
+                        </td>
+                        {nonPinnedSpan > 0 && (
                           <td
-                            key={col.id}
-                            headers={col.id}
-                            className="p-1 border-r border-slate-200 dark:border-slate-800/80"
+                            colSpan={nonPinnedSpan}
+                            className={`py-1.5 px-3 ${theme.bannerBg} text-[11px] font-mono tabular-nums ${theme.bannerMetaText}`}
                           >
-                            <input
-                              type={col.type === 'number' ? 'number' : 'text'}
-                              min={col.type === 'number' ? '0' : undefined}
-                              step={col.type === 'number' ? 'any' : undefined}
-                              value={row[fieldKey] || ''}
-                              onChange={(e) => handleCellChange(row.id, fieldKey, e.target.value)}
-                              placeholder={col.key === 'room' ? `Room ${idx + 1}` : '0'}
-                              className={`w-full bg-white dark:bg-slate-950/70 hover:bg-slate-50 dark:hover:bg-slate-950 focus:bg-white dark:focus:bg-slate-950 border border-slate-300 dark:border-slate-800 focus:border-emerald-500 rounded px-2 py-1.5 text-xs text-slate-950 dark:text-white placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none transition-colors ${
-                                col.type === 'number' ? 'text-right font-mono' : 'text-left'
-                              }`}
-                            />
+                            <span>
+                              Req {Math.round(floorReqLumens).toLocaleString()} lm · Achieved {Math.round(floorInstLumens).toLocaleString()} lm · {Math.round(floorCfm).toLocaleString()} CFM · {floorTr.toFixed(2)} TR ({floorAcRooms} AC)
+                            </span>
                           </td>
-                        );
-                      })}
+                        )}
+                      </tr>
 
-                      {/* H23: Room Lux Category Selector (IS:3646) */}
+                      {/* Floor Rooms */}
+                      {entries.map(({ row, origIdx, displaySl }, posInFloor) => {
+                        const idx = origIdx;
+                        const isSelected = selectedIds.has(row.id);
+                        const isDragging = draggedIndex === idx;
+                        const isDragOver = dragOverIndex === idx && draggedIndex !== idx;
+                        const calc = rowLuxCalcs[idx];
+                        const hCalc = rowHvacCalcs[idx];
+                        const luxRef = getLuxReferenceById(row.luxCategoryId);
+                        const resolvedLuxId = luxRef?.id || '';
+                        const currentFloor = row.floor || 'Ground Floor';
+                        const stickyRowBg = isDragging
+                          ? 'bg-slate-200 dark:bg-slate-800'
+                          : isDragOver
+                          ? 'bg-emerald-50 dark:bg-emerald-950'
+                          : isSelected
+                          ? 'bg-rose-50 dark:bg-rose-950'
+                          : 'bg-white dark:bg-slate-900 group-hover/row:bg-slate-50 dark:group-hover/row:bg-slate-800';
+
+                        return (
+                          <tr
+                            key={row.id}
+                            onDragOver={(e) => handleDragOver(idx, e)}
+                            onDrop={(e) => handleDrop(idx, e)}
+                            onDragEnd={handleDragEnd}
+                            className={`group/row transition-colors ${
+                              isDragging
+                                ? 'opacity-40 bg-slate-200 dark:bg-slate-800'
+                                : isDragOver
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 ring-2 ring-inset ring-emerald-500/70'
+                                : isSelected
+                                ? 'bg-rose-50 dark:bg-rose-950/25 hover:bg-rose-100/70 dark:hover:bg-rose-950/35'
+                                : `${theme.rowBg} ${theme.rowHoverBg}`
+                            }`}
+                          >
+                            {/* Selection Checkbox (Sticky Left 0) */}
+                            <td
+                              style={{
+                                left: 0,
+                                width: SEL_COL_PX,
+                                minWidth: SEL_COL_PX,
+                                maxWidth: SEL_COL_PX,
+                              }}
+                              className={`py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800/80 text-center sticky z-10 ${stickyRowBg}`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleRowSelection(row.id)}
+                                className="text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 inline-flex items-center justify-center p-1"
+                                title={isSelected ? 'Unselect row' : 'Select row for deletion'}
+                              >
+                                {isSelected ? (
+                                  <CheckSquare className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                                ) : (
+                                  <Square className="w-4 h-4" />
+                                )}
+                              </button>
+                            </td>
+
+                            {/* Drag Handle + Up/Down Arrows (Sticky Left 44) */}
+                            <td
+                              style={{
+                                left: SEL_COL_PX,
+                                width: ORDER_COL_PX,
+                                minWidth: ORDER_COL_PX,
+                                maxWidth: ORDER_COL_PX,
+                              }}
+                              className={`py-1.5 px-1 border-r border-slate-200 dark:border-slate-800/80 sticky z-10 ${stickyRowBg} ${
+                                coreStickyLayout.lastKey === null ? FROZEN_EDGE_SHADOW : ''
+                              }`}
+                            >
+                              <div className="flex items-center justify-center gap-0.5">
+                                <span
+                                  draggable
+                                  onDragStart={(e) => handleDragStart(idx, e)}
+                                  className="p-1 rounded cursor-grab active:cursor-grabbing text-slate-500 dark:text-slate-400 hover:text-emerald-700 dark:hover:text-emerald-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                  title={`Drag to reorder within ${floorName}`}
+                                >
+                                  <GripVertical className="w-4 h-4" />
+                                </span>
+                                <div className="flex flex-col">
+                                  <button
+                                    type="button"
+                                    onClick={() => moveRow(idx, -1)}
+                                    disabled={posInFloor === 0}
+                                    className="text-slate-500 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white disabled:opacity-25 p-0.5"
+                                    title="Move up in floor"
+                                  >
+                                    <ArrowUp className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => moveRow(idx, 1)}
+                                    disabled={posInFloor === entries.length - 1}
+                                    className="text-slate-500 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white disabled:opacity-25 p-0.5"
+                                    title="Move down in floor"
+                                  >
+                                    <ArrowDown className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              </div>
+                            </td>
+
+                            {/* Core & Area (Sticky Left Pinned) */}
+                            {visibleCoreCols.map((col) => {
+                              const leftPx = coreStickyLayout.leftMap[col.key] ?? 0;
+                              const widthPx = coreStickyLayout.widthMap[col.key] ?? 100;
+                              const isEdge = col.key === coreStickyLayout.lastKey;
+                              const cellStyle = {
+                                left: leftPx,
+                                width: widthPx,
+                                minWidth: widthPx,
+                                maxWidth: widthPx,
+                              };
+
+                              if (col.key === 'slNo') {
+                                return (
+                                  <td
+                                    key={col.id}
+                                    headers={col.id}
+                                    style={cellStyle}
+                                    className={`py-1.5 px-2 border-r border-slate-200 dark:border-slate-800/80 text-center font-mono font-bold tabular-nums sticky z-10 ${stickyRowBg} ${theme.badgeText} ${
+                                      isEdge ? FROZEN_EDGE_SHADOW : ''
+                                    }`}
+                                  >
+                                    {displaySl}
+                                  </td>
+                                );
+                              }
+                              if (col.key === 'floor') {
+                                return (
+                                  <td
+                                    key={col.id}
+                                    headers={col.id}
+                                    style={cellStyle}
+                                    className={`p-1 border-r border-slate-200 dark:border-slate-800/80 sticky z-10 ${stickyRowBg} ${
+                                      isEdge ? FROZEN_EDGE_SHADOW : ''
+                                    }`}
+                                  >
+                                    <select
+                                      value={currentFloor}
+                                      onChange={(e) => handleCellChange(row.id, 'floor', e.target.value)}
+                                      className={`w-full border rounded px-2 py-1.5 text-[11px] font-medium focus:outline-none transition-colors ${theme.selectBg} ${theme.selectText} ${theme.selectBorder}`}
+                                    >
+                                      {!FLOOR_OPTIONS.includes(currentFloor) && (
+                                        <option value={currentFloor}>{currentFloor}</option>
+                                      )}
+                                      {FLOOR_OPTIONS.map((f) => (
+                                        <option key={f} value={f}>
+                                          {f}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </td>
+                                );
+                              }
+                              return (
+                                <td
+                                  key={col.id}
+                                  headers={col.id}
+                                  style={cellStyle}
+                                  className={`p-1 border-r border-slate-200 dark:border-slate-800/80 sticky z-10 ${stickyRowBg} ${
+                                    isEdge ? FROZEN_EDGE_SHADOW : ''
+                                  }`}
+                                >
+                                  <input
+                                    type={col.type === 'number' ? 'number' : 'text'}
+                                    min={col.type === 'number' ? '0' : undefined}
+                                    step={col.type === 'number' ? 'any' : undefined}
+                                    value={getRowCellValue(row, col.key)}
+                                    onChange={(e) => handleCellChange(row.id, col.key, e.target.value)}
+                                    placeholder={col.key === 'room' ? `Room ${displaySl}` : '0'}
+                                    className={`w-full bg-white dark:bg-slate-950/80 hover:bg-slate-50 dark:hover:bg-slate-950 focus:bg-white dark:focus:bg-slate-950 border border-slate-300 dark:border-slate-800 focus:border-emerald-500 rounded px-2 py-1.5 text-xs text-slate-950 dark:text-white placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none transition-colors ${
+                                      col.type === 'number' ? 'text-right font-mono tabular-nums' : 'text-left'
+                                    }`}
+                                  />
+                                </td>
+                              );
+                            })}
+
+                      {/* Lux Calc (LX1..LX5) */}
                       {visibleColumnIds.has('inv_hdr_lux_category') && (
                         <td
                           headers="inv_hdr_lux_category"
@@ -2206,7 +2919,6 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                         </td>
                       )}
 
-                      {/* H24: Target Lux (editable, defaults from IS:3646) */}
                       {visibleColumnIds.has('inv_hdr_target_lux') && (
                         <td
                           headers="inv_hdr_target_lux"
@@ -2226,7 +2938,7 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                               }
                               onChange={(e) => handleCellChange(row.id, 'targetLux', e.target.value)}
                               placeholder={luxRef ? String(luxRef.recommendedLux) : 'Lux'}
-                              className="w-full bg-white dark:bg-slate-950/80 border border-slate-300 dark:border-slate-800 focus:border-amber-500 rounded px-2 py-1 text-xs text-right font-mono text-amber-800 dark:text-amber-300 focus:outline-none"
+                              className="w-full bg-white dark:bg-slate-950/80 border border-slate-300 dark:border-slate-800 focus:border-amber-500 rounded px-2 py-1 text-xs text-right font-mono tabular-nums text-amber-800 dark:text-amber-300 focus:outline-none"
                             />
                             {luxRef && (
                               <span className="text-[9px] text-slate-600 dark:text-slate-400 text-right font-mono px-0.5">
@@ -2237,11 +2949,10 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                         </td>
                       )}
 
-                      {/* H25: Calculated Required Lumens based on Area */}
                       {visibleColumnIds.has('inv_hdr_req_lumens') && (
                         <td
                           headers="inv_hdr_req_lumens"
-                          className="py-1.5 px-2.5 border-r border-slate-200 dark:border-slate-800/80 bg-amber-50/50 dark:bg-amber-950/10 text-right font-mono"
+                          className="py-1.5 px-2.5 border-r border-slate-200 dark:border-slate-800/80 bg-amber-50/50 dark:bg-amber-950/10 text-right font-mono tabular-nums"
                           title={
                             calc.areaSqm > 0 && calc.targetLux > 0
                               ? `Effective Area: ${calc.areaSqm.toFixed(2)} m² | Raw (Lux×Area): ${Math.round(calc.rawLuxAreaLumens).toLocaleString()} lm | Design (÷ UF×MF): ${Math.round(calc.requiredDesignLumens).toLocaleString()} lm`
@@ -2254,7 +2965,8 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                                 {Math.round(calc.requiredDesignLumens).toLocaleString()} lm
                               </div>
                               <div className="text-[9px] text-slate-600 dark:text-slate-400">
-                                {calc.areaSqm.toFixed(1)} m² · raw {Math.round(calc.rawLuxAreaLumens).toLocaleString()}
+                                {calc.areaSqm.toFixed(1)} m² · raw{' '}
+                                {Math.round(calc.rawLuxAreaLumens).toLocaleString()}
                               </div>
                             </div>
                           ) : (
@@ -2263,28 +2975,30 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                         </td>
                       )}
 
-                      {/* H26: Installed Lumens & Achieved Lux */}
                       {visibleColumnIds.has('inv_hdr_installed_lux') && (
                         <td
                           headers="inv_hdr_installed_lux"
-                          className="py-1.5 px-2.5 border-r border-slate-200 dark:border-slate-800/80 bg-amber-50/50 dark:bg-amber-950/10 text-right font-mono"
+                          className="py-1.5 px-2.5 border-r border-slate-200 dark:border-slate-800/80 bg-amber-50/50 dark:bg-amber-950/10 text-right font-mono tabular-nums"
                         >
                           {calc.installedLumens > 0 ? (
                             <div>
                               <div className="font-semibold text-cyan-700 dark:text-cyan-300 text-xs">
-                                {calc.areaSqm > 0 ? `${Math.round(calc.achievedLux)} lx` : `${Math.round(calc.installedLumens).toLocaleString()} lm`}
+                                {calc.areaSqm > 0
+                                  ? `${Math.round(calc.achievedLux)} lx`
+                                  : `${Math.round(calc.installedLumens).toLocaleString()} lm`}
                               </div>
                               <div className="text-[9px] text-slate-600 dark:text-slate-400">
                                 {Math.round(calc.installedLumens).toLocaleString()} lm
                               </div>
                             </div>
                           ) : (
-                            <span className="text-[10px] text-slate-400 dark:text-slate-500">0 lm</span>
+                            <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                              0 lm
+                            </span>
                           )}
                         </td>
                       )}
 
-                      {/* H27: Lux Gap / Status */}
                       {visibleColumnIds.has('inv_hdr_lux_status') && (
                         <td
                           headers="inv_hdr_lux_status"
@@ -2313,7 +3027,7 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                         </td>
                       )}
 
-                      {/* H28: AC Required Yes / No Selector */}
+                      {/* HVAC / CFM & Cooling Load (HV1..HV3) */}
                       {visibleColumnIds.has('inv_hdr_ac_required') && (
                         <td
                           headers="inv_hdr_ac_required"
@@ -2346,7 +3060,6 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                         </td>
                       )}
 
-                      {/* H29: Room CFM & Toilet Ventilation Mode */}
                       {visibleColumnIds.has('inv_hdr_cfm_vent') && (
                         <td
                           headers="inv_hdr_cfm_vent"
@@ -2365,16 +3078,29 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                               className="w-full bg-white dark:bg-slate-950/90 border border-slate-300 dark:border-slate-800 focus:border-cyan-600 dark:focus:border-cyan-500 rounded px-1.5 py-1 text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none"
                             >
                               <option value="general">General ({hvacSettings.generalAch} ACH)</option>
-                              <option value="toilet">Toilet Vent ({hvacSettings.toiletAch} ACH)</option>
-                              <option value="kitchen_lab">Kitchen / Lab ({hvacSettings.kitchenLabAch} ACH)</option>
+                              <option value="toilet">
+                                Toilet Vent ({hvacSettings.toiletAch} ACH)
+                              </option>
+                              <option value="kitchen_lab">
+                                Kitchen / Lab ({hvacSettings.kitchenLabAch} ACH)
+                              </option>
                             </select>
                             <div className="flex items-center justify-between text-[10px] font-mono tabular-nums px-0.5">
                               <span className="text-sky-700 dark:text-sky-300 font-semibold">
-                                {hCalc.areaSqm > 0 ? `${Math.round(hCalc.requiredCfm)} CFM` : '– CFM'}
+                                {hCalc.areaSqm > 0
+                                  ? `${Math.round(hCalc.requiredCfm)} CFM`
+                                  : '– CFM'}
                               </span>
-                              <span className="text-slate-600 dark:text-slate-400 truncate max-w-[95px]" title={hCalc.ventSummary}>
+                              <span
+                                className="text-slate-600 dark:text-slate-400 truncate max-w-[95px]"
+                                title={hCalc.ventSummary}
+                              >
                                 {hCalc.effectiveVentType === 'toilet'
-                                  ? `Exh: ${hCalc.recH13 > 0 ? `${hCalc.recH13}×225` : `${hCalc.recH14}×300`}`
+                                  ? `Exh: ${
+                                      hCalc.recH13 > 0
+                                        ? `${hCalc.recH13}×225`
+                                        : `${hCalc.recH14}×300`
+                                    }`
                                   : hCalc.ventSummary}
                               </span>
                             </div>
@@ -2382,7 +3108,6 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                         </td>
                       )}
 
-                      {/* H30: Calculated Cooling Load (TR / BTU) */}
                       {visibleColumnIds.has('inv_hdr_cooling_load') && (
                         <td
                           headers="inv_hdr_cooling_load"
@@ -2396,7 +3121,8 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                                 {hCalc.calculatedTr.toFixed(2)} TR
                               </div>
                               <div className="text-[9px] text-slate-600 dark:text-slate-400">
-                                {Math.round(hCalc.totalBtuHr).toLocaleString()} BTU/h · {hCalc.acSizingLabel}
+                                {Math.round(hCalc.totalBtuHr).toLocaleString()} BTU/h ·{' '}
+                                {hCalc.acSizingLabel}
                               </div>
                             </div>
                           ) : (
@@ -2405,109 +3131,263 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                         </td>
                       )}
 
-                      {/* Remaining Columns (subset of H05 - H22; #H17-#H21 include Raw / Emergency toggle) */}
-                      {visibleRemainingCols.map((col) => {
-                        const fieldKey = col.key as Exclude<InventoryColumn['key'], 'slNo'>;
-                        const hasPowerToggle = isRawEmergencyKey(fieldKey);
-                        const powerMode: PowerSourceType = hasPowerToggle
-                          ? getRowPowerSource(row, fieldKey as RawEmergencyColumnKey)
-                          : fieldKey === 'tonnage'
-                          ? getRowPowerSource(row, 'noOfAc')
-                          : 'raw';
-                        const isEmergency = hasPowerToggle && powerMode === 'emergency';
-
-                        return (
-                          <td
-                            key={col.id}
-                            headers={col.id}
-                            className={`p-1 border-r border-slate-200 dark:border-slate-800/80 align-top ${
-                              isEmergency ? 'bg-amber-50/70 dark:bg-amber-950/15' : ''
-                            }`}
-                          >
-                            <div className="flex flex-col gap-1">
-                              <input
-                                type={col.type === 'number' ? 'number' : 'text'}
-                                min={col.type === 'number' ? '0' : undefined}
-                                step={col.type === 'number' ? 'any' : undefined}
-                                value={row[fieldKey] || ''}
-                                onChange={(e) => handleCellChange(row.id, fieldKey, e.target.value)}
-                                placeholder="0"
-                                className={`w-full bg-white dark:bg-slate-950/70 hover:bg-slate-50 dark:hover:bg-slate-950 focus:bg-white dark:focus:bg-slate-950 border rounded px-2 py-1.5 text-xs placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none transition-colors text-right font-mono tabular-nums ${
-                                  isEmergency
-                                    ? 'border-amber-400 dark:border-amber-500/50 focus:border-amber-600 dark:focus:border-amber-400 text-amber-800 dark:text-amber-200'
-                                    : 'border-slate-300 dark:border-slate-800 focus:border-emerald-600 dark:focus:border-emerald-500 text-slate-900 dark:text-white'
-                                }`}
-                              />
-                              {hasPowerToggle && (
-                                <div
-                                  className="flex items-center p-0.5 rounded bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 gap-0.5"
-                                  role="group"
-                                  aria-label={`${col.label} power supply mode for ${row.room || `Room ${idx + 1}`}`}
-                                >
-                                  <button
-                                    type="button"
-                                    aria-pressed={!isEmergency}
-                                    onClick={() =>
-                                      handlePowerSourceChange(
-                                        row.id,
-                                        fieldKey as RawEmergencyColumnKey,
-                                        'raw'
-                                      )
-                                    }
-                                    className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors shrink-0 ${
-                                      !isEmergency
-                                        ? 'bg-slate-700 text-white'
-                                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                                    }`}
-                                    title="Raw Power Supply"
-                                  >
-                                    Raw
-                                  </button>
-                                  <button
-                                    type="button"
-                                    aria-pressed={isEmergency}
-                                    onClick={() =>
-                                      handlePowerSourceChange(
-                                        row.id,
-                                        fieldKey as RawEmergencyColumnKey,
-                                        'emergency'
-                                      )
-                                    }
-                                    className={`flex-1 px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors whitespace-nowrap ${
-                                      isEmergency
-                                        ? 'bg-amber-600 text-white'
-                                        : 'text-slate-600 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300'
-                                    }`}
-                                    title="Emergency / UPS / DG Supply"
-                                  >
-                                    Emergency
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                          </td>
-                        );
+                      {/* Grouped Load Cells */}
+                      {LOAD_GROUPS.map((group) => {
+                        const allGroupCols = schema.getGroupCols(group);
+                        const visCols = getVisibleColsForGroup(group);
+                        if (allGroupCols.length === 0) {
+                          return (
+                            <td
+                              key={`empty-cell-${group}-${row.id}`}
+                              className="p-1.5 border-r border-slate-200 dark:border-slate-800/80 text-center text-slate-400 dark:text-slate-600 text-[10px]"
+                            >
+                              —
+                            </td>
+                          );
+                        }
+                        return visCols.map((col) => renderLoadBodyCell(row, idx, col));
                       })}
                     </tr>
+                  );
+                })}
+
+                      {/* Color-coded Floor Subtotal Row */}
+                      <tr className={`${theme.subtotalBg} border-b-2 ${theme.subtotalBorder}`}>
+                        <td
+                          style={{
+                            left: 0,
+                            width: SEL_COL_PX,
+                            minWidth: SEL_COL_PX,
+                            maxWidth: SEL_COL_PX,
+                          }}
+                          className={`py-2 px-1 border-r ${theme.subtotalBorder} sticky z-10 ${theme.subtotalStickyBg}`}
+                        />
+                        <td
+                          style={{
+                            left: SEL_COL_PX,
+                            width: ORDER_COL_PX,
+                            minWidth: ORDER_COL_PX,
+                            maxWidth: ORDER_COL_PX,
+                          }}
+                          className={`py-2 px-1 border-r ${theme.subtotalBorder} text-center font-mono text-[9px] font-bold uppercase ${theme.subtotalText} sticky z-10 ${theme.subtotalStickyBg} ${
+                            coreStickyLayout.lastKey === null ? FROZEN_EDGE_SHADOW : ''
+                          }`}
+                        >
+                          Sub
+                        </td>
+                        {visibleCoreCols.map((col) => {
+                          const leftPx = coreStickyLayout.leftMap[col.key] ?? 0;
+                          const widthPx = coreStickyLayout.widthMap[col.key] ?? 100;
+                          const isEdge = col.key === coreStickyLayout.lastKey;
+                          const cellStyle = {
+                            left: leftPx,
+                            width: widthPx,
+                            minWidth: widthPx,
+                            maxWidth: widthPx,
+                          };
+                          if (col.key === 'slNo') {
+                            return (
+                              <td
+                                key={`sub-${floorName}-${col.id}`}
+                                style={cellStyle}
+                                className={`py-2 px-2 border-r ${theme.subtotalBorder} text-center font-mono text-[10px] font-bold ${theme.subtotalText} sticky z-10 ${theme.subtotalStickyBg} ${
+                                  isEdge ? FROZEN_EDGE_SHADOW : ''
+                                }`}
+                              >
+                                Σ
+                              </td>
+                            );
+                          }
+                          if (col.key === 'floor') {
+                            return (
+                              <td
+                                key={`sub-${floorName}-${col.id}`}
+                                style={cellStyle}
+                                className={`py-2 px-2 border-r ${theme.subtotalBorder} text-[11px] font-bold truncate ${theme.subtotalText} sticky z-10 ${theme.subtotalStickyBg} ${
+                                  isEdge ? FROZEN_EDGE_SHADOW : ''
+                                }`}
+                              >
+                                {floorName}
+                              </td>
+                            );
+                          }
+                          if (col.key === 'room') {
+                            return (
+                              <td
+                                key={`sub-${floorName}-${col.id}`}
+                                style={cellStyle}
+                                className={`py-2 px-2 border-r ${theme.subtotalBorder} text-[11px] font-semibold ${theme.subtotalText} sticky z-10 ${theme.subtotalStickyBg} ${
+                                  isEdge ? FROZEN_EDGE_SHADOW : ''
+                                }`}
+                              >
+                                Subtotal ({entries.length} {entries.length === 1 ? 'room' : 'rooms'})
+                              </td>
+                            );
+                          }
+                          const val = getFloorColTotal(col.key);
+                          return (
+                            <td
+                              key={`sub-${floorName}-${col.id}`}
+                              style={cellStyle}
+                              className={`py-2 px-2 border-r ${theme.subtotalBorder} text-right font-mono tabular-nums font-bold text-[11px] ${theme.subtotalText} sticky z-10 ${theme.subtotalStickyBg} ${
+                                isEdge ? FROZEN_EDGE_SHADOW : ''
+                              }`}
+                            >
+                              {Number.isInteger(val) ? val : val.toFixed(2)}
+                            </td>
+                          );
+                        })}
+
+                        {/* Lux Subtotals */}
+                        {visibleColumnIds.has('inv_hdr_lux_category') && (
+                          <td className={`py-2 px-2 border-r ${theme.subtotalBorder} text-[10px] font-mono ${theme.bannerMetaText}`}>
+                            Floor Lux
+                          </td>
+                        )}
+                        {visibleColumnIds.has('inv_hdr_target_lux') && (
+                          <td className={`py-2 px-2 border-r ${theme.subtotalBorder} text-right text-[10px] text-slate-500`}>
+                            –
+                          </td>
+                        )}
+                        {visibleColumnIds.has('inv_hdr_req_lumens') && (
+                          <td className={`py-2 px-2 border-r ${theme.subtotalBorder} text-right font-mono tabular-nums font-semibold text-[11px] text-amber-800 dark:text-amber-300`}>
+                            {Math.round(floorReqLumens).toLocaleString()} lm
+                          </td>
+                        )}
+                        {visibleColumnIds.has('inv_hdr_installed_lux') && (
+                          <td className={`py-2 px-2 border-r ${theme.subtotalBorder} text-right font-mono tabular-nums font-semibold text-[11px] text-cyan-800 dark:text-cyan-300`}>
+                            {Math.round(floorInstLumens).toLocaleString()} lm
+                          </td>
+                        )}
+                        {visibleColumnIds.has('inv_hdr_lux_status') && (
+                          <td className={`py-2 px-2 border-r ${theme.subtotalBorder} text-[11px] font-mono tabular-nums font-semibold`}>
+                            {floorReqLumens > 0 ? (
+                              <span
+                                className={
+                                  floorInstLumens >= floorReqLumens
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-rose-700 dark:text-rose-300'
+                                }
+                              >
+                                {floorInstLumens >= floorReqLumens ? '+' : ''}
+                                {Math.round(floorInstLumens - floorReqLumens).toLocaleString()} lm
+                              </span>
+                            ) : (
+                              <span className="text-slate-500">–</span>
+                            )}
+                          </td>
+                        )}
+
+                        {/* HVAC Subtotals */}
+                        {visibleColumnIds.has('inv_hdr_ac_required') && (
+                          <td className={`py-2 px-2 border-r ${theme.subtotalBorder} text-center text-[10px] font-mono tabular-nums font-semibold text-cyan-800 dark:text-cyan-300`}>
+                            {floorAcRooms}/{entries.length} AC
+                          </td>
+                        )}
+                        {visibleColumnIds.has('inv_hdr_cfm_vent') && (
+                          <td className={`py-2 px-2 border-r ${theme.subtotalBorder} text-right font-mono tabular-nums font-semibold text-[11px] text-sky-800 dark:text-sky-300`}>
+                            {Math.round(floorCfm).toLocaleString()} CFM
+                          </td>
+                        )}
+                        {visibleColumnIds.has('inv_hdr_cooling_load') && (
+                          <td className={`py-2 px-2 border-r ${theme.subtotalBorder} text-right font-mono tabular-nums font-semibold text-[11px] text-cyan-800 dark:text-cyan-300`}>
+                            {floorTr.toFixed(2)} TR
+                          </td>
+                        )}
+
+                        {/* Load Group Subtotals */}
+                        {LOAD_GROUPS.map((group) => {
+                          const allGroupCols = schema.getGroupCols(group);
+                          const visCols = getVisibleColsForGroup(group);
+                          if (allGroupCols.length === 0) {
+                            return (
+                              <td
+                                key={`sub-empty-${floorName}-${group}`}
+                                className={`py-2 px-2 border-r ${theme.subtotalBorder} text-center text-slate-400 text-[10px]`}
+                              >
+                                —
+                              </td>
+                            );
+                          }
+                          return visCols.map((col) => {
+                            const total = getFloorColTotal(col.key);
+                            const isTonnageCol = col.key === 'tonnage';
+                            const hasSplit = powerToggleKeySet.has(col.key) || isTonnageCol;
+                            const split = hasSplit ? getFloorColSplit(col.key) : null;
+                            const fmt = (n: number) =>
+                              isTonnageCol
+                                ? `${Number(n.toFixed(2))} TR`
+                                : Number.isInteger(n)
+                                ? n
+                                : Number(n.toFixed(2));
+                            return (
+                              <td
+                                key={`sub-${floorName}-${col.id}`}
+                                className={`py-2 px-2 border-r ${theme.subtotalBorder} text-right font-mono tabular-nums align-top`}
+                              >
+                                <div className={`font-bold text-[11px] ${theme.subtotalText}`}>
+                                  {fmt(total)}
+                                </div>
+                                {split && (split.raw > 0 || split.emergency > 0) && (
+                                  <div className="text-[9px] leading-tight opacity-80">
+                                    R:{fmt(split.raw)} · E:{fmt(split.emergency)}
+                                  </div>
+                                )}
+                              </td>
+                            );
+                          });
+                        })}
+                      </tr>
+                    </React.Fragment>
                   );
                 })
               )}
             </tbody>
 
-            {/* Totals Footer */}
+            {/* Totals Footer (Frozen Bottom + Frozen Left Core & Area) */}
             {rows.length > 0 && (
               <tfoot className="bg-slate-100 dark:bg-slate-950 border-t-2 border-slate-300 dark:border-slate-700 sticky bottom-0 z-20">
                 <tr>
-                  <td className="py-2.5 px-2 border-r border-slate-300 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 sticky left-0 z-30" />
-                  <td className="py-2.5 px-2 border-r border-slate-300 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 sticky left-12 z-30" />
+                  <td
+                    style={{
+                      left: 0,
+                      width: SEL_COL_PX,
+                      minWidth: SEL_COL_PX,
+                      maxWidth: SEL_COL_PX,
+                    }}
+                    className="py-2.5 px-1.5 border-r border-slate-300 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 sticky z-30"
+                  />
+                  <td
+                    style={{
+                      left: SEL_COL_PX,
+                      width: ORDER_COL_PX,
+                      minWidth: ORDER_COL_PX,
+                      maxWidth: ORDER_COL_PX,
+                    }}
+                    className={`py-2.5 px-1.5 border-r border-slate-300 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 sticky z-30 ${
+                      coreStickyLayout.lastKey === null ? FROZEN_EDGE_SHADOW : ''
+                    }`}
+                  />
 
-                  {/* Totals for visible core columns */}
+                  {/* Core Totals (Sticky Left Pinned) */}
                   {visibleCoreCols.map((col) => {
+                    const leftPx = coreStickyLayout.leftMap[col.key] ?? 0;
+                    const widthPx = coreStickyLayout.widthMap[col.key] ?? 100;
+                    const isEdge = col.key === coreStickyLayout.lastKey;
+                    const cellStyle = {
+                      left: leftPx,
+                      width: widthPx,
+                      minWidth: widthPx,
+                      maxWidth: widthPx,
+                    };
                     if (col.key === 'slNo') {
                       return (
                         <td
                           key={col.id}
-                          className="py-2.5 px-2 border-r border-slate-300 dark:border-slate-800 text-center font-mono text-[11px] text-slate-600 dark:text-slate-400"
+                          style={cellStyle}
+                          className={`py-2.5 px-2 border-r border-slate-300 dark:border-slate-800 text-center font-mono text-[11px] text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-slate-950 sticky z-30 ${
+                            isEdge ? FROZEN_EDGE_SHADOW : ''
+                          }`}
                         >
                           Σ
                         </td>
@@ -2517,7 +3397,10 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                       return (
                         <td
                           key={col.id}
-                          className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
+                          style={cellStyle}
+                          className={`py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 bg-slate-100 dark:bg-slate-950 sticky z-30 ${
+                            isEdge ? FROZEN_EDGE_SHADOW : ''
+                          }`}
                         >
                           {presentFloors.length} {presentFloors.length === 1 ? 'floor' : 'floors'}
                         </td>
@@ -2527,7 +3410,10 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                       return (
                         <td
                           key={col.id}
-                          className="py-2.5 px-3 border-r border-slate-300 dark:border-slate-800 font-bold text-xs uppercase tracking-wider text-emerald-700 dark:text-emerald-400"
+                          style={cellStyle}
+                          className={`py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 font-bold text-xs uppercase tracking-wider text-emerald-700 dark:text-emerald-400 bg-slate-100 dark:bg-slate-950 sticky z-30 ${
+                            isEdge ? FROZEN_EDGE_SHADOW : ''
+                          }`}
                         >
                           Total ({rows.length} {rows.length === 1 ? 'room' : 'rooms'})
                         </td>
@@ -2537,14 +3423,17 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                     return (
                       <td
                         key={col.id}
-                        className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-right font-mono font-bold text-emerald-700 dark:text-emerald-300 text-xs"
+                        style={cellStyle}
+                        className={`py-2.5 px-2 border-r border-slate-300 dark:border-slate-800 text-right font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300 text-xs bg-slate-100 dark:bg-slate-950 sticky z-30 ${
+                          isEdge ? FROZEN_EDGE_SHADOW : ''
+                        }`}
                       >
                         {Number.isInteger(total) ? total : total.toFixed(2)}
                       </td>
                     );
                   })}
 
-                  {/* Lux Totals Columns (subset of H23 - H27) */}
+                  {/* Lux Totals */}
                   {visibleColumnIds.has('inv_hdr_lux_category') && (
                     <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-[10px] text-amber-800 dark:text-amber-300/90 font-mono bg-amber-50 dark:bg-amber-950/20">
                       UF {luxSettings.utilizationFactor} · MF {luxSettings.maintenanceFactor}
@@ -2556,25 +3445,32 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                     </td>
                   )}
                   {visibleColumnIds.has('inv_hdr_req_lumens') && (
-                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-right font-mono font-bold text-amber-800 dark:text-amber-300 text-xs bg-amber-50 dark:bg-amber-950/20">
+                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-right font-mono tabular-nums font-bold text-amber-800 dark:text-amber-300 text-xs bg-amber-50 dark:bg-amber-950/20">
                       {Math.round(luxTotals.totalRequiredDesignLumens).toLocaleString()} lm
                     </td>
                   )}
                   {visibleColumnIds.has('inv_hdr_installed_lux') && (
-                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-right font-mono font-bold text-cyan-800 dark:text-cyan-300 text-xs bg-amber-50 dark:bg-amber-950/20">
+                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-right font-mono tabular-nums font-bold text-cyan-800 dark:text-cyan-300 text-xs bg-amber-50 dark:bg-amber-950/20">
                       {Math.round(luxTotals.totalInstalledLumens).toLocaleString()} lm
                     </td>
                   )}
                   {visibleColumnIds.has('inv_hdr_lux_status') && (
-                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-xs font-mono font-semibold bg-amber-50 dark:bg-amber-950/20">
+                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-xs font-mono tabular-nums font-semibold bg-amber-50 dark:bg-amber-950/20">
                       {luxTotals.totalRequiredDesignLumens > 0 ? (
                         luxTotals.totalInstalledLumens >= luxTotals.totalRequiredDesignLumens ? (
                           <span className="text-emerald-700 dark:text-emerald-400">
-                            +{Math.round(luxTotals.totalInstalledLumens - luxTotals.totalRequiredDesignLumens).toLocaleString()} lm
+                            +
+                            {Math.round(
+                              luxTotals.totalInstalledLumens - luxTotals.totalRequiredDesignLumens
+                            ).toLocaleString()}{' '}
+                            lm
                           </span>
                         ) : (
                           <span className="text-rose-700 dark:text-rose-300">
-                            {Math.round(luxTotals.totalInstalledLumens - luxTotals.totalRequiredDesignLumens).toLocaleString()} lm
+                            {Math.round(
+                              luxTotals.totalInstalledLumens - luxTotals.totalRequiredDesignLumens
+                            ).toLocaleString()}{' '}
+                            lm
                           </span>
                         )
                       ) : (
@@ -2583,54 +3479,41 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                     </td>
                   )}
 
-                  {/* HVAC Totals Columns (subset of H28 - H30) */}
+                  {/* HVAC Totals */}
                   {visibleColumnIds.has('inv_hdr_ac_required') && (
-                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-center text-[11px] font-mono font-semibold text-cyan-800 dark:text-cyan-300 bg-cyan-50 dark:bg-cyan-950/20">
+                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-center text-[11px] font-mono tabular-nums font-semibold text-cyan-800 dark:text-cyan-300 bg-cyan-50 dark:bg-cyan-950/20">
                       {rowHvacCalcs.filter((c) => c.acEnabled).length}/{rows.length} AC
                     </td>
                   )}
                   {visibleColumnIds.has('inv_hdr_cfm_vent') && (
-                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-right font-mono font-bold text-sky-800 dark:text-sky-300 text-xs bg-cyan-50 dark:bg-cyan-950/20">
-                      {Math.round(rowHvacCalcs.reduce((s, c) => s + c.requiredCfm, 0)).toLocaleString()} CFM
+                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-right font-mono tabular-nums font-bold text-sky-800 dark:text-sky-300 text-xs bg-cyan-50 dark:bg-cyan-950/20">
+                      {Math.round(
+                        rowHvacCalcs.reduce((s, c) => s + c.requiredCfm, 0)
+                      ).toLocaleString()}{' '}
+                      CFM
                     </td>
                   )}
                   {visibleColumnIds.has('inv_hdr_cooling_load') && (
-                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-right font-mono font-bold text-cyan-800 dark:text-cyan-300 text-xs bg-cyan-50 dark:bg-cyan-950/20">
+                    <td className="py-2.5 px-2.5 border-r border-slate-300 dark:border-slate-800 text-right font-mono tabular-nums font-bold text-cyan-800 dark:text-cyan-300 text-xs bg-cyan-50 dark:bg-cyan-950/20">
                       {rowHvacCalcs.reduce((s, c) => s + c.calculatedTr, 0).toFixed(2)} TR
                     </td>
                   )}
 
-                  {/* Totals for visible remaining columns (subset of H05 - H22) */}
-                  {visibleRemainingCols.map((col) => {
-                    const total = columnTotals[col.key] || 0;
-                    const split = isRawEmergencyKey(col.key)
-                      ? rawEmergencyTotals[col.key]
-                      : col.key === 'tonnage'
-                      ? tonnageSplit
-                      : null;
-                    const isTonnageCol = col.key === 'tonnage';
-                    const fmt = (n: number) =>
-                      isTonnageCol
-                        ? `${Number(n.toFixed(2))} TR`
-                        : Number.isInteger(n)
-                        ? n
-                        : Number(n.toFixed(2));
-                    return (
-                      <td
-                        key={col.id}
-                        className="py-2 px-2 border-r border-slate-300 dark:border-slate-800 text-right font-mono tabular-nums align-top"
-                      >
-                        <div className="font-bold text-emerald-700 dark:text-emerald-300 text-xs">{fmt(total)}</div>
-                        {split && (
-                          <div className="mt-0.5 space-y-0.5 text-[10px] leading-tight font-medium">
-                            <div className="text-slate-700 dark:text-slate-300">Raw: {fmt(split.raw)}</div>
-                            <div className={split.emergency > 0 ? 'text-amber-700 dark:text-amber-300' : 'text-slate-500'}>
-                              Emg: {fmt(split.emergency)}
-                            </div>
-                          </div>
-                        )}
-                      </td>
-                    );
+                  {/* Grouped Load Totals */}
+                  {LOAD_GROUPS.map((group) => {
+                    const allGroupCols = schema.getGroupCols(group);
+                    const visCols = getVisibleColsForGroup(group);
+                    if (allGroupCols.length === 0) {
+                      return (
+                        <td
+                          key={`empty-ftr-${group}`}
+                          className="py-2 px-2 border-r border-slate-300 dark:border-slate-800 text-center text-slate-400 text-[10px]"
+                        >
+                          —
+                        </td>
+                      );
+                    }
+                    return visCols.map((col) => renderLoadFooterCell(col));
                   })}
                 </tr>
               </tfoot>
@@ -2648,7 +3531,8 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
               <span>Room-Wise Illumination &amp; Lux Requirement Summary (IS:3646)</span>
             </h3>
             <span className="text-xs text-slate-600 dark:text-slate-400 font-mono">
-              Design Formula: Lumens = (Lux × Area m²) ÷ (UF {luxSettings.utilizationFactor} × MF {luxSettings.maintenanceFactor})
+              Design Formula: Lumens = (Lux × Area m²) ÷ (UF {luxSettings.utilizationFactor} × MF{' '}
+              {luxSettings.maintenanceFactor})
             </span>
           </div>
 
@@ -2657,13 +3541,23 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
               const calc = rowLuxCalcs[idx];
               if (calc.areaSqm <= 0 || calc.targetLux <= 0) return null;
               const isCompliant = calc.luxGap >= 0;
-              // Suggest additional 20W tubes (default) or 36W panels if deficit exists
-              const needed20wTubes = calc.lumenGap > 0 && luxSettings.lumenPer20wTube > 0
-                ? Math.ceil(calc.lumenGap / luxSettings.lumenPer20wTube)
-                : 0;
-              const needed36wPanels = calc.lumenGap > 0 && luxSettings.lumenPer36wSurface > 0
-                ? Math.ceil(calc.lumenGap / luxSettings.lumenPer36wSurface)
-                : 0;
+              const needed20wTubes =
+                calc.lumenGap > 0 && luxSettings.lumenPer20wTube > 0
+                  ? Math.ceil(calc.lumenGap / luxSettings.lumenPer20wTube)
+                  : 0;
+              const needed36wPanels =
+                calc.lumenGap > 0 && luxSettings.lumenPer36wSurface > 0
+                  ? Math.ceil(calc.lumenGap / luxSettings.lumenPer36wSurface)
+                  : 0;
+              const fallbackCol = schema.lightCols[0];
+              const fallbackLumens = fallbackCol ? getEffectiveColumnLumens(fallbackCol) : 0;
+              const neededFallback =
+                !schema.byKey.tube20w &&
+                !schema.byKey.surfaceLight36w &&
+                calc.lumenGap > 0 &&
+                fallbackLumens > 0
+                  ? Math.ceil(calc.lumenGap / fallbackLumens)
+                  : 0;
 
               return (
                 <div
@@ -2676,7 +3570,9 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <span className="text-[10px] font-mono text-slate-600 dark:text-slate-400">Sl.no. {idx + 1}</span>
+                      <span className="text-[10px] font-mono text-slate-600 dark:text-slate-400">
+                        Sl.no. {idx + 1}
+                      </span>
                       <h4 className="font-bold text-slate-900 dark:text-white text-sm">
                         {row.room || `Room ${idx + 1}`}
                       </h4>
@@ -2698,29 +3594,64 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
                   <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-200 dark:border-slate-800/80 text-[11px]">
                     <div>
                       <span className="text-slate-600 dark:text-slate-400 block">Effective Area</span>
-                      <span className="font-mono font-semibold text-slate-900 dark:text-white">{calc.areaSqm.toFixed(2)} m²</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-600 dark:text-slate-400 block">Target / Achieved Lux</span>
                       <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                        {calc.targetLux} / <span className={isCompliant ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-300'}>{Math.round(calc.achievedLux)} lx</span>
+                        {calc.areaSqm.toFixed(2)} m²
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-600 dark:text-slate-400 block">Required Lumens</span>
-                      <span className="font-mono font-bold text-amber-800 dark:text-amber-300">{Math.round(calc.requiredDesignLumens).toLocaleString()} lm</span>
+                      <span className="text-slate-600 dark:text-slate-400 block">
+                        Target / Achieved Lux
+                      </span>
+                      <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                        {calc.targetLux} /{' '}
+                        <span
+                          className={
+                            isCompliant
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-amber-700 dark:text-amber-300'
+                          }
+                        >
+                          {Math.round(calc.achievedLux)} lx
+                        </span>
+                      </span>
                     </div>
                     <div>
-                      <span className="text-slate-600 dark:text-slate-400 block">Installed Lumens</span>
-                      <span className="font-mono font-semibold text-cyan-800 dark:text-cyan-300">{Math.round(calc.installedLumens).toLocaleString()} lm</span>
+                      <span className="text-slate-600 dark:text-slate-400 block">
+                        Required Lumens
+                      </span>
+                      <span className="font-mono font-bold text-amber-800 dark:text-amber-300">
+                        {Math.round(calc.requiredDesignLumens).toLocaleString()} lm
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-600 dark:text-slate-400 block">
+                        Installed Lumens
+                      </span>
+                      <span className="font-mono font-semibold text-cyan-800 dark:text-cyan-300">
+                        {Math.round(calc.installedLumens).toLocaleString()} lm
+                      </span>
                     </div>
                   </div>
 
                   {!isCompliant && calc.lumenGap > 0 && (
                     <div className="pt-1.5 border-t border-slate-200 dark:border-slate-800/80 text-[11px] text-slate-700 dark:text-slate-300">
-                      <span className="text-amber-800 dark:text-amber-300 font-semibold">Deficit: {Math.round(calc.lumenGap).toLocaleString()} lm</span>
+                      <span className="text-amber-800 dark:text-amber-300 font-semibold">
+                        Deficit: {Math.round(calc.lumenGap).toLocaleString()} lm
+                      </span>
                       <span className="text-slate-600 dark:text-slate-400 block">
-                        Suggested: +{needed20wTubes} nos. 20W Tube OR +{needed36wPanels} nos. 36W Light
+                        {neededFallback > 0 && fallbackCol
+                          ? `Suggested: +${neededFallback} nos. ${fallbackCol.badgeId} ${fallbackCol.label}`
+                          : [
+                              needed20wTubes > 0
+                                ? `+${needed20wTubes} nos. ${schema.getBadge('tube20w')} 20W Tube`
+                                : '',
+                              needed36wPanels > 0
+                                ? `+${needed36wPanels} nos. ${schema.getBadge('surfaceLight36w')} 36W Surface`
+                                : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' OR ')
+                              .replace(/^/, 'Suggested: ')}
                       </span>
                     </div>
                   )}
@@ -2744,11 +3675,47 @@ export const InventoryTable: React.FC<InventoryTableProps> = ({
         onSyncSingleRowToInventory={handleSyncSingleHvacRow}
       />
 
-      {/* IS:3646 Lux Reference Chart Modal */}
-      <LuxReferenceModal
-        isOpen={isLuxRefModalOpen}
-        onClose={() => setIsLuxRefModalOpen(false)}
+      {/* Add Column Modal */}
+      <AddColumnModal
+        isOpen={addModalGroup !== null}
+        group={addModalGroup}
+        nextBadgeId={addModalGroup ? schema.getNextBadgeId(addModalGroup) : ''}
+        existingLabels={schema.allCols.map((c) => c.label)}
+        onClose={() => setAddModalGroup(null)}
+        onAdd={handleAddColumnConfirm}
       />
+
+      {/* IS:3646 Lux Reference Chart Modal */}
+      <LuxReferenceModal isOpen={isLuxRefModalOpen} onClose={() => setIsLuxRefModalOpen(false)} />
+
+      {/* Non-blocking Undo Toast for Column Deletion */}
+      {undoToast && (
+        <div
+          className="fixed bottom-4 right-4 z-50 flex items-center gap-3 px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-950 text-white border border-slate-700 shadow-2xl text-xs"
+          role="status"
+        >
+          <span>
+            Removed <strong className="font-mono text-amber-300">{undoToast.badgeId}</strong> (
+            {undoToast.label}). IDs renumbered.
+          </span>
+          <button
+            type="button"
+            onClick={handleUndoDelete}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
+          >
+            <Undo2 className="w-3 h-3" />
+            Undo
+          </button>
+          <button
+            type="button"
+            onClick={() => setUndoToast(null)}
+            className="p-0.5 rounded text-slate-400 hover:text-white"
+            aria-label="Dismiss notification"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

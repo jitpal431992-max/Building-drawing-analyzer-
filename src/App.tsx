@@ -22,11 +22,15 @@ import {
 } from './data/dsrHelpers';
 import { buildCompareEntry, CompareRef, makeCompareKey } from './utils/dsrCompare';
 import { STORAGE_KEY_INVENTORY, createEmptyRow } from './data/inventorySchema';
+import { inferVentTypeFromRoom } from './data/hvacStandards';
+import type { SyncedFloorPlanRoom } from './plane-tracer/syncTypes';
 import { Header } from './components/Header';
 
 // Route-level & modal-level lazy code splitting for fast initial load
-const FloorPlanMapper = lazy(() =>
-  import('./components/FloorPlanMapper').then((m) => ({ default: m.FloorPlanMapper }))
+const PlaneTracerWorkspace = lazy(() =>
+  import('./plane-tracer/PlaneTracerWorkspace').then((m) => ({
+    default: m.PlaneTracerWorkspace,
+  }))
 );
 const InventoryTable = lazy(() =>
   import('./components/InventoryTable').then((m) => ({ default: m.InventoryTable }))
@@ -157,12 +161,9 @@ export default function App() {
           if (saved) {
             const parsed = JSON.parse(saved) as DSRMasterItem[];
             if (Array.isArray(parsed) && parsed.length > 0) {
-              const { enrichItemWithSuggestedTags } = await import('./utils/tagAnalyzer');
-              loadedFromStorage = parsed.map((it) =>
-                !it.isModified && !it.isCustomAdded
-                  ? enrichItemWithSuggestedTags(it).item
-                  : it
-              );
+              // Baseline items are already pre-tagged inside dsrMasterItems.json;
+              // live tag analysis runs on edit/add flows instead of every startup.
+              loadedFromStorage = parsed;
             }
           }
         } catch (e) {
@@ -879,16 +880,23 @@ export default function App() {
   };
 
   const handleSyncRoomsFromFloorPlan = (
-    mappedRooms: { floor: string; roomName: string; sqmt: number; sqft: number }[],
-    mode: 'smart' | 'replace' | 'append'
+    mappedRooms: SyncedFloorPlanRoom[],
+    mode: 'smart' | 'replace' | 'append',
+    navigateToInventory = true
   ) => {
-    const buildNewRow = (m: { floor: string; roomName: string; sqmt: number; sqft: number }) => ({
-      ...createEmptyRow(m.floor),
-      floor: m.floor,
-      room: m.roomName,
-      sqmt: m.sqmt > 0 ? String(m.sqmt) : '',
-      sqft: m.sqft > 0 ? String(m.sqft) : '',
-    });
+    const buildNewRow = (m: SyncedFloorPlanRoom): InventoryRow => {
+      const ventType = inferVentTypeFromRoom(m.roomName);
+      return {
+        ...createEmptyRow(m.floor),
+        floor: m.floor,
+        room: m.roomName,
+        sqmt: m.sqmt > 0 ? String(m.sqmt) : '',
+        sqft: m.sqft > 0 ? String(m.sqft) : '',
+        ventType,
+        acRequired:
+          typeof m.hvac === 'boolean' ? (m.hvac ? 'yes' : 'no') : undefined,
+      };
+    };
 
     const isBlankRow = (r: InventoryRow) =>
       !r.room.trim() && !r.sqmt.trim() && !r.sqft.trim();
@@ -915,8 +923,15 @@ export default function App() {
         if (matchIdx >= 0) {
           next[matchIdx] = {
             ...next[matchIdx],
+            room: m.roomName,
             sqmt: m.sqmt > 0 ? String(m.sqmt) : next[matchIdx].sqmt,
             sqft: m.sqft > 0 ? String(m.sqft) : next[matchIdx].sqft,
+            acRequired:
+              typeof m.hvac === 'boolean'
+                ? m.hvac
+                  ? 'yes'
+                  : 'no'
+                : next[matchIdx].acRequired,
           };
         } else {
           next.push(buildNewRow(m));
@@ -925,9 +940,13 @@ export default function App() {
       return next.length > 0 ? next : mappedRooms.map(buildNewRow);
     });
 
-    setCurrentView('inventory');
+    if (navigateToInventory) {
+      setCurrentView('inventory');
+    }
     showToast(
-      `Synced ${mappedRooms.length} mapped ${mappedRooms.length === 1 ? 'room' : 'rooms'} from floor plan into Inventory.`
+      `Synced ${mappedRooms.length} room ${
+        mappedRooms.length === 1 ? 'label & area' : 'labels & areas'
+      } from floor plan into Inventory.`
     );
   };
 
@@ -1097,13 +1116,21 @@ export default function App() {
         onToggleTheme={toggleTheme}
       />
 
-      {/* Main Container (80% screen width on desktop across all pages) */}
-      <main className="flex-1 w-[96%] sm:w-[92%] lg:w-[80%] mx-auto px-2 sm:px-3 py-2.5 sm:py-3">
+      {/* Main Container (Full viewport width for Floor Plan CAD tracer; 80% centered on data/schedule pages) */}
+      <main
+        className={
+          currentView === 'floor-plan'
+            ? 'flex-1 w-full p-0 min-h-0'
+            : 'flex-1 w-[96%] sm:w-[92%] lg:w-[80%] mx-auto px-2 sm:px-3 py-2.5 sm:py-3'
+        }
+      >
         <Suspense fallback={<ViewFallback />}>
           {currentView === 'floor-plan' ? (
-            /* Step 1: Architectural Floor Plan Mapper before Inventory */
-            <FloorPlanMapper
-              onSendRoomsToInventory={handleSyncRoomsFromFloorPlan}
+            /* Step 1: Plane-tracer Architectural Floor Plan Studio */
+            <PlaneTracerWorkspace
+              onSendRoomsToInventory={(rooms, mode) =>
+                handleSyncRoomsFromFloorPlan(rooms, mode, true)
+              }
               onSkipToInventory={() => setCurrentView('inventory')}
               onNotify={showToast}
             />
@@ -1117,6 +1144,9 @@ export default function App() {
                 setCurrentView('building-load');
               }}
               onProceedToNext={() => setCurrentView('catalog')}
+              onSyncFromFloorPlan={(rooms, mode) =>
+                handleSyncRoomsFromFloorPlan(rooms, mode, false)
+              }
               onNotify={showToast}
             />
           ) : currentView === 'building-load' ? (
