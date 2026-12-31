@@ -5,6 +5,7 @@ import {
   InventoryLoadGroup,
   InventoryRow,
 } from '../types';
+import { scheduleJsonSave } from '../utils/projectJsonStore';
 
 export const STORAGE_KEY_INVENTORY = 'dsr_inventory_table_v1';
 export const STORAGE_KEY_INVENTORY_SCHEMA = 'dsr_inventory_schema_v1';
@@ -221,11 +222,7 @@ export function loadPersistedInventorySchema(): PersistedInventorySchema {
 }
 
 export function savePersistedInventorySchema(schema: PersistedInventorySchema): void {
-  try {
-    localStorage.setItem(STORAGE_KEY_INVENTORY_SCHEMA, JSON.stringify(schema));
-  } catch (e) {
-    console.error('Failed to persist inventory schema:', e);
-  }
+  scheduleJsonSave(STORAGE_KEY_INVENTORY_SCHEMA, schema, 200);
 }
 
 export function formatBadgeRange(cols: InventoryColumn[], prefix = '#'): string {

@@ -25,6 +25,11 @@ import { STORAGE_KEY_INVENTORY, createEmptyRow } from './data/inventorySchema';
 import { inferVentTypeFromRoom } from './data/hvacStandards';
 import type { SyncedFloorPlanRoom } from './plane-tracer/syncTypes';
 import { Header } from './components/Header';
+import {
+  downloadProjectJsonBackup,
+  importProjectJsonBackup,
+  scheduleJsonSave,
+} from './utils/projectJsonStore';
 
 // Route-level & modal-level lazy code splitting for fast initial load
 const PlaneTracerWorkspace = lazy(() =>
@@ -293,65 +298,45 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 3000);
   }, []);
 
-  // Debounced localStorage synchronization (guarded until catalog hydration finishes)
+  // Unified debounced browser JSON persistence (flushes automatically on tab hide/unload)
   useEffect(() => {
     if (!catalogReadyRef.current) return;
-    const timer = window.setTimeout(() => {
-      try {
-        localStorage.setItem(STORAGE_KEY_MASTER_ITEMS, JSON.stringify(items));
-      } catch (e) {
-        console.error('Failed to persist items to localStorage:', e);
-      }
-    }, 350);
-    return () => window.clearTimeout(timer);
+    scheduleJsonSave(STORAGE_KEY_MASTER_ITEMS, items, 400);
   }, [items]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      try {
-        localStorage.setItem(STORAGE_KEY_ESTIMATE, JSON.stringify(estimateItems));
-      } catch (e) {
-        console.error('Failed to persist estimate to localStorage:', e);
-      }
-    }, 300);
-    return () => window.clearTimeout(timer);
+    scheduleJsonSave(STORAGE_KEY_ESTIMATE, estimateItems, 250);
   }, [estimateItems]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      try {
-        localStorage.setItem(STORAGE_KEY_INVENTORY, JSON.stringify(inventoryRows));
-      } catch (e) {
-        console.error('Failed to persist inventory rows:', e);
-      }
-    }, 300);
-    return () => window.clearTimeout(timer);
+    scheduleJsonSave(STORAGE_KEY_INVENTORY, inventoryRows, 250);
   }, [inventoryRows]);
 
-  // Flush pending writes before tab close/reload so debounced edits are never lost
   useEffect(() => {
-    const flushAll = () => {
-      try {
-        if (catalogReadyRef.current && latestItemsRef.current.length > 0) {
-          localStorage.setItem(STORAGE_KEY_MASTER_ITEMS, JSON.stringify(latestItemsRef.current));
-        }
-        localStorage.setItem(STORAGE_KEY_ESTIMATE, JSON.stringify(latestEstimateRef.current));
-        localStorage.setItem(STORAGE_KEY_INVENTORY, JSON.stringify(latestInventoryRef.current));
-      } catch {
-        // ignore storage quota errors on unload
-      }
-    };
-    window.addEventListener('beforeunload', flushAll);
-    return () => window.removeEventListener('beforeunload', flushAll);
-  }, []);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_COMPARE, JSON.stringify(compareRefs));
-    } catch {
-      // ignore storage errors
-    }
+    scheduleJsonSave(STORAGE_KEY_COMPARE, compareRefs, 250);
   }, [compareRefs]);
+
+  const handleExportProjectJson = useCallback(() => {
+    const count = downloadProjectJsonBackup('CPWD_DSR_Project');
+    showToast(`Exported project backup (${count} saved section${count === 1 ? '' : 's'}).`);
+  }, [showToast]);
+
+  const handleImportProjectJson = useCallback(
+    async (file: File) => {
+      try {
+        const count = await importProjectJsonBackup(file);
+        showToast(`Imported ${count} project section${count === 1 ? '' : 's'}. Reloading...`);
+        window.setTimeout(() => {
+          window.location.reload();
+        }, 450);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Failed to import project backup.';
+        showToast(message);
+      }
+    },
+    [showToast]
+  );
 
   const compareKeys = useMemo(
     () => new Set(compareRefs.map((r) => r.key)),
@@ -1114,6 +1099,8 @@ export default function App() {
         }}
         theme={theme}
         onToggleTheme={toggleTheme}
+        onExportProjectJson={handleExportProjectJson}
+        onImportProjectJson={handleImportProjectJson}
       />
 
       {/* Main Container (Edge-to-edge for Floor Plan CAD tracer; full width with compact padding on all other pages) */}

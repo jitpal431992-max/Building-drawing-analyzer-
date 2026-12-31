@@ -19,6 +19,7 @@ import {
   calculateMcbDbSchedule,
 } from '../data/mcbDbCalculator';
 import { useInventorySchema } from '../context/InventorySchemaContext';
+import { scheduleJsonSave } from '../utils/projectJsonStore';
 import {
   SldDocument,
   applySldOverridesToMcbDbResult,
@@ -93,20 +94,12 @@ export const McbDbCalculation: React.FC<McbDbCalculationProps> = ({
   });
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_MCBDB_SETTINGS, JSON.stringify(settings));
-    } catch (e) {
-      console.error('Failed to persist MCBDB settings:', e);
-    }
+    scheduleJsonSave(STORAGE_KEY_MCBDB_SETTINGS, settings, 250);
   }, [settings]);
 
   useEffect(() => {
     if (!sldDoc) return;
-    try {
-      localStorage.setItem(STORAGE_KEY_MCBDB_SLD, JSON.stringify(sldDoc));
-    } catch (e) {
-      console.error('Failed to persist SLD document:', e);
-    }
+    scheduleJsonSave(STORAGE_KEY_MCBDB_SLD, sldDoc, 300);
   }, [sldDoc]);
 
   const baseResult = useMemo(

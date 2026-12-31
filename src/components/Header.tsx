@@ -11,6 +11,8 @@ import {
   Sparkles,
   Sun,
   Moon,
+  Download,
+  Upload,
 } from 'lucide-react';
 import { ViewMode, ReviewState } from '../types';
 
@@ -22,6 +24,8 @@ interface HeaderProps {
   onOpenAddItemModal: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
+  onExportProjectJson?: () => void;
+  onImportProjectJson?: (file: File) => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -32,7 +36,10 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenAddItemModal,
   theme,
   onToggleTheme,
+  onExportProjectJson,
+  onImportProjectJson,
 }) => {
+  const importInputRef = React.useRef<HTMLInputElement>(null);
   const workflowTabs: {
     id: ViewMode;
     step: string;
@@ -112,6 +119,43 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {onImportProjectJson && (
+              <>
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) onImportProjectJson(file);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => importInputRef.current?.click()}
+                  className="flex items-center gap-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/90 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-[11px] font-medium px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  title="Import saved project JSON backup"
+                >
+                  <Upload className="w-3 h-3 text-sky-700 dark:text-sky-400" />
+                  <span className="hidden lg:inline">Import JSON</span>
+                </button>
+              </>
+            )}
+
+            {onExportProjectJson && (
+              <button
+                type="button"
+                onClick={onExportProjectJson}
+                className="flex items-center gap-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/90 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-[11px] font-medium px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title="Download full project backup as JSON"
+              >
+                <Download className="w-3 h-3 text-emerald-700 dark:text-emerald-400" />
+                <span className="hidden lg:inline">Export JSON</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onToggleTheme}

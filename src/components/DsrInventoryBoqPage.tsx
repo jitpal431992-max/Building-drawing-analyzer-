@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { BOQItem, DSRMasterItem, InventoryRow } from '../types';
 import { formatINR } from '../utils/formatters';
+import { scheduleJsonSave } from '../utils/projectJsonStore';
 import { DEFAULT_MCBDB_SETTINGS, McbDbSettings } from '../data/mcbDbCalculator';
 import {
   DEFAULT_DSR_MAPPING_OPTIONS,
@@ -103,19 +104,11 @@ export const DsrInventoryBoqPage: React.FC<DsrInventoryBoqPageProps> = ({
   const [pickerSearch, setPickerSearch] = useState('');
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_MAPPING_OPTS, JSON.stringify(options));
-    } catch (e) {
-      console.error(e);
-    }
+    scheduleJsonSave(STORAGE_KEY_MAPPING_OPTS, options, 250);
   }, [options]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_MAPPING_OVERRIDES, JSON.stringify(codeOverrides));
-    } catch (e) {
-      console.error(e);
-    }
+    scheduleJsonSave(STORAGE_KEY_MAPPING_OVERRIDES, codeOverrides, 250);
   }, [codeOverrides]);
 
   const allLoadRangesLabel = [

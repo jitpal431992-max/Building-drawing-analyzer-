@@ -1,20 +1,28 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlignFloorGridModal,
-  type AlignFloorGridRequest,
-  type GridPreviewOverlayState,
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  AlignFloorGridRequest,
+  GridPreviewOverlayState,
 } from './components/AlignFloorGridModal';
-import { CalibrationModal } from './components/CalibrationModal';
-import {
-  CopyFloorElementsModal,
-  type CopyFloorElementsRequest,
-} from './components/CopyFloorElementsModal';
+import type { CopyFloorElementsRequest } from './components/CopyFloorElementsModal';
 import { DraftingCanvas } from './components/DraftingCanvas';
-import { ExportModal } from './components/ExportModal';
 import { FloorTabsBar } from './components/FloorTabsBar';
 import { InspectorPanel, type FloorRoomScheduleGroup } from './components/InspectorPanel';
 import { ToolRail } from './components/ToolRail';
 import { getFloorOrderRank } from '../utils/floorTheme';
+import { scheduleJsonSave } from '../utils/projectJsonStore';
+
+const CalibrationModal = lazy(() =>
+  import('./components/CalibrationModal').then((m) => ({ default: m.CalibrationModal }))
+);
+const ExportModal = lazy(() =>
+  import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
+);
+const CopyFloorElementsModal = lazy(() =>
+  import('./components/CopyFloorElementsModal').then((m) => ({ default: m.CopyFloorElementsModal }))
+);
+const AlignFloorGridModal = lazy(() =>
+  import('./components/AlignFloorGridModal').then((m) => ({ default: m.AlignFloorGridModal }))
+);
 import { ButtonTooltipLayer } from './components/TooltipHelper';
 import { TopBar, type InventorySyncMode } from './components/TopBar';
 import {
@@ -322,14 +330,7 @@ export function PlaneTracerWorkspace({
   }, []);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(
-        PANEL_WIDTHS_STORAGE_KEY,
-        JSON.stringify({ toolRailWidth, inspectorWidth })
-      );
-    } catch {
-      // Ignore storage quota errors
-    }
+    scheduleJsonSave(PANEL_WIDTHS_STORAGE_KEY, { toolRailWidth, inspectorWidth }, 250);
   }, [toolRailWidth, inspectorWidth]);
 
   const handleStartPanelResize = useCallback(
@@ -644,9 +645,9 @@ export function PlaneTracerWorkspace({
         openingGroupCodes,
         openingPresets,
       };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      scheduleJsonSave(STORAGE_KEY, payload, 350);
     } catch {
-      // Ignore storage quota errors
+      // Ignore storage errors
     }
   }, [
     activeFloorId,
@@ -939,11 +940,7 @@ export function PlaneTracerWorkspace({
   // Keep latest room label & area snapshot synced to localStorage for direct Inventory tab pulls
   useEffect(() => {
     if (!hasHydratedRef.current) return;
-    try {
-      localStorage.setItem(STORAGE_KEY_SYNCED_ROOMS, JSON.stringify(allFloorsMappedRooms));
-    } catch {
-      // ignore storage errors
-    }
+    scheduleJsonSave(STORAGE_KEY_SYNCED_ROOMS, allFloorsMappedRooms, 300);
   }, [allFloorsMappedRooms]);
 
   const handleSyncToInventory = useCallback(() => {
@@ -3480,63 +3477,65 @@ export function PlaneTracerWorkspace({
         />
       </main>
 
-      {pendingCalibrationSpan && (
-        <CalibrationModal
-          pointA={pendingCalibrationSpan.pointA}
-          pointB={pendingCalibrationSpan.pointB}
-          currentUnit={calibration.unit}
-          isAlreadyCalibrated={calibration.isCalibrated}
-          existingWallCount={walls.length}
-          existingDimensionCount={dimensions.length}
-          defaultPreserveDimensions={calibration.locked}
-          onConfirm={handleConfirmCalibration}
-          onCancel={() => setPendingCalibrationSpan(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {pendingCalibrationSpan && (
+          <CalibrationModal
+            pointA={pendingCalibrationSpan.pointA}
+            pointB={pendingCalibrationSpan.pointB}
+            currentUnit={calibration.unit}
+            isAlreadyCalibrated={calibration.isCalibrated}
+            existingWallCount={walls.length}
+            existingDimensionCount={dimensions.length}
+            defaultPreserveDimensions={calibration.locked}
+            onConfirm={handleConfirmCalibration}
+            onCancel={() => setPendingCalibrationSpan(null)}
+          />
+        )}
 
-      {exportOpen && (
-        <ExportModal
-          hasUnderlay={Boolean(underlayImage)}
-          hasStructuralGrid={hasStructuralGridLines(structuralGrid)}
-          defaultIncludeStructuralGrid={layers.showStructuralGrid !== false && structuralGrid.enabled}
-          wallCount={walls.length}
-          openingCount={openings.length}
-          labelCount={labels.length}
-          onExportSvg={handleExportSvg}
-          onExportPng={handleExportPng}
-          onExportJpeg={handleExportJpeg}
-          onExportPdf={handleExportPdf}
-          onClose={() => setExportOpen(false)}
-        />
-      )}
+        {exportOpen && (
+          <ExportModal
+            hasUnderlay={Boolean(underlayImage)}
+            hasStructuralGrid={hasStructuralGridLines(structuralGrid)}
+            defaultIncludeStructuralGrid={layers.showStructuralGrid !== false && structuralGrid.enabled}
+            wallCount={walls.length}
+            openingCount={openings.length}
+            labelCount={labels.length}
+            onExportSvg={handleExportSvg}
+            onExportPng={handleExportPng}
+            onExportJpeg={handleExportJpeg}
+            onExportPdf={handleExportPdf}
+            onClose={() => setExportOpen(false)}
+          />
+        )}
 
-      {copyFloorOpen && (
-        <CopyFloorElementsModal
-          floors={liveFloors}
-          activeFloorId={activeFloorId}
-          selectedWallCount={selectedWallIds.length}
-          selectedOpeningCount={selectedOpeningIds.length}
-          selectedWallIds={selectedWallIds}
-          selectedOpeningIds={selectedOpeningIds}
-          onCopy={handleCopyFloorElements}
-          onClose={() => setCopyFloorOpen(false)}
-        />
-      )}
+        {copyFloorOpen && (
+          <CopyFloorElementsModal
+            floors={liveFloors}
+            activeFloorId={activeFloorId}
+            selectedWallCount={selectedWallIds.length}
+            selectedOpeningCount={selectedOpeningIds.length}
+            selectedWallIds={selectedWallIds}
+            selectedOpeningIds={selectedOpeningIds}
+            onCopy={handleCopyFloorElements}
+            onClose={() => setCopyFloorOpen(false)}
+          />
+        )}
 
-      {alignGridOpen && liveFloors.length >= 2 && (
-        <AlignFloorGridModal
-          floors={liveFloors}
-          activeFloor={activeFloor}
-          defaultReferenceFloorId={referenceFloor.id}
-          onAutoGenerateGridForFloor={handleAutoGenerateGridForFloorId}
-          onPreviewChange={setGridPreviewOverlay}
-          onApply={handleApplyGridAlignment}
-          onClose={() => {
-            setAlignGridOpen(false);
-            setGridPreviewOverlay(null);
-          }}
-        />
-      )}
+        {alignGridOpen && liveFloors.length >= 2 && (
+          <AlignFloorGridModal
+            floors={liveFloors}
+            activeFloor={activeFloor}
+            defaultReferenceFloorId={referenceFloor.id}
+            onAutoGenerateGridForFloor={handleAutoGenerateGridForFloorId}
+            onPreviewChange={setGridPreviewOverlay}
+            onApply={handleApplyGridAlignment}
+            onClose={() => {
+              setAlignGridOpen(false);
+              setGridPreviewOverlay(null);
+            }}
+          />
+        )}
+      </Suspense>
 
       <ButtonTooltipLayer />
     </div>
